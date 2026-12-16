@@ -1,0 +1,21 @@
+#pragma once
+
+// Console command: jumpto <where>[:<worldspace>]
+//
+//   jumpto 5,-3                 exterior cell X,Y of your worldspace (Tamriel from an interior)
+//   jumpto 5,-3:DLC2SolstheimWorld   ... of another worldspace (editor ID or form ID)
+//   jumpto 000133C6             a cell by form ID (interior or exterior)
+//   jumpto WhiterunBanneredMare a cell by editor ID
+//
+// Works from anywhere, interiors included. In an exterior the player lands a few units above the
+// highest ground of the open spot nearest the cell's center; an interior uses the game's own
+// center-on-cell spot (as coc does). God mode is on from the jump until the player touches the
+// ground, then back to what it was.
+namespace Jump
+{
+	// a_args: everything after "jumpto".
+	void Command(std::string_view a_args);
+
+	// At plugin load: the per-frame hook a jump runs on.
+	void Install();
+}
