@@ -11,6 +11,9 @@ coordinates, form ID or editor ID, from anywhere, and land on open ground instea
 jumpto 5,-3                          exterior cell 5,-3 of the worldspace you're in (Tamriel from an interior)
 jumpto 5,-3:0x3C                     cell 5,-3 of Tamriel, naming it by form ID
 jumpto 12,5:DLC2SolstheimWorld       a cell of another worldspace, by editor ID
+jumpto whiterun                       a place by its name (also winterhold, raven rock, ... or any map marker's name)
+jumpto places [text]                 the built-in places, and map markers matching text
+jumpto reset <place> | reset all     your own spot for a place gone, the default is back
 jumpto DLC2SolstheimWorld            a worldspace alone: Raven Rock (Tamriel: Whiterun's gate, a city: inside its gate)
 jumpto WhiterunBanneredMare          a cell by editor ID (here an interior)
 jumpto 0x000133C6                    a cell by form ID (here Riverwood's Sleeping Giant Inn)
@@ -57,6 +60,36 @@ jumpto <cell form ID or editor ID>[:worldspace]
   A cell with the same editor ID as your text wins over a worldspace.
 - Before an exterior jump the mod asks the game whether the worldspace has a cell at those coordinates. If it
   has none: `jumpto: <worldspace> has no cell <x>,<y>`, and nothing happens.
+
+## Places by name
+
+`jumpto whiterun`, `jumpto winterhold`, `jumpto shors stone`, `jumpto raven rock`: names are matched ignoring
+case, spaces, hyphens and apostrophes.
+
+- **Cities** (Whiterun, Solitude, Windhelm, Riften, Markarth): just inside the city's gate, exactly what the city
+  worldspace alone does (live gate data, open-cities fallback).
+- **Towns and villages:** Winterhold, Dawnstar, Falkreath, Morthal, Riverwood, Rorikstead, Ivarstead, Dragon
+  Bridge, Karthwasten, Shor's Stone, Kynesgrove, Helgen, College of Winterhold, and on Solstheim Raven Rock,
+  Skaal Village and Tel Mithryn: the position and heading of the map marker's fast travel target, read from the
+  game as it is now, with the vanilla numbers built in as a fallback. If a place's plugin isn't loaded the
+  console says so.
+- **Any map marker** by the name the map shows (`jumpto bleak falls barrow`), read live, so mods and translated
+  games work. Its fast travel target is used, or the marker itself (with the open-spot check) if it has none.
+  With several markers of one name: the one in your worldspace, else Tamriel, else the lowest form ID; the
+  others are listed.
+- **Order for `jumpto <text>`:** X,Y; your own spot for a place; a built-in place; a cell by form ID or editor
+  ID; a map marker by name; a worldspace alone. A place therefore wins over a cell with the same editor ID
+  (vanilla has three: `Riverwood`, `Whiterun`, `Kynesgrove`); the form ID still reaches the cell.
+- **Your own spot:** `jumpto save whiterun` stores your own Whiterun as a normal saved jump; `jumpto whiterun` and
+  `jumpto back whiterun` then use it (`jumpto: using your own 'whiterun'`). An older saved jump that already has
+  a place's name counts as an override. The defaults are never written to your file.
+- **Back to the default:** `jumpto reset whiterun`, or `jumpto deletejump whiterun`. `jumpto reset all` reverts
+  every overridden place and no other saved jump; it lists them first and does it when you run it again as the
+  very next jumpto command.
+- `jumpto places [text]` lists the places (`(yours)` marks overrides) and, with text, matching map markers (at
+  most 40). `jumpto listjumps` marks overrides too.
+
+**Places are new in 0.3 and have not been tried in game.**
 
 ## Saved jumps
 

@@ -1,6 +1,7 @@
 #include "Jump.h"
 
 #include "Entry.h"
+#include "Names.h"
 #include "Parse.h"
 #include "Places.h"
 
@@ -485,6 +486,18 @@ namespace Jump
 			Clock::time_point  lastCorrection;
 		};
 
+		struct Marker
+		{
+			std::string        name;    // as displayed
+			std::string        key;     // normalized
+			RE::TESObjectREFR* ref{ nullptr };     // the map marker
+			RE::TESObjectREFR* target{ nullptr };  // its fast travel target (linked ref without keyword), if any
+			RE::TESWorldSpace* world{ nullptr };
+		};
+		std::vector<Marker> g_markers;  // every map marker in the worldspaces' persistent cells, by its displayed name
+		bool                g_markersBuilt = false;
+		Names::ResetConfirm g_reset;
+
 		std::optional<Job> g_job;
 		unsigned           g_epoch = 0;  // changes when a save is loaded or a new game starts: queued moves of the old one are dropped
 
@@ -826,6 +839,80 @@ namespace Jump
 			return &store;
 		}
 
+		// Every map marker with a displayed name, read live from the worldspaces' persistent cells (so
+		// mods and translated games work too). Built on first use, dropped when a game is loaded.
+		const std::vector<Marker>& Markers()
+		{
+			if (g_markersBuilt) {
+				return g_markers;
+			}
+			g_markers.clear();
+			g_markersBuilt = true;
+			for (auto* world : RE::TESDataHandler::GetSingleton()->GetFormArray<RE::TESWorldSpace>()) {
+				if (!world || !world->persistentCell) {
+					continue;
+				}
+				world->persistentCell->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+					if (!a_ref || a_ref->IsDeleted()) {
+						return RE::BSContainer::ForEachResult::kContinue;
+					}
+					const auto* extra = a_ref->extraList.GetByType<RE::ExtraMapMarker>();
+					const char* name = extra && extra->mapData ? extra->mapData->locationName.GetFullName() : nullptr;
+					if (name && *name) {
+						g_markers.push_back({ name, Names::Normalize(name), a_ref, a_ref->extraList.GetLinkedRef(nullptr), world });
+					}
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+			}
+			SKSE::log::info("jumpto: {} map markers with a name", g_markers.size());
+			return g_markers;
+		}
+
+		// A name that is a place: a built-in one or a map marker's.
+		bool IsPlaceKey(const std::string& a_key)
+		{
+			if (Names::FindDefault(a_key)) {
+				return true;
+			}
+			const auto& markers = Markers();
+			return std::ranges::any_of(markers, [&](const Marker& a_marker) { return a_marker.key == a_key; });
+		}
+
+		std::vector<std::string> SavedNames()
+		{
+			auto* store = Saved();
+			return store ? store->Find("") : std::vector<std::string>{};
+		}
+
+		// The markers with this name: the one in the player's worldspace, else Tamriel, else the lowest
+		// form ID; the others are listed.
+		const Marker* PickMarker(std::string_view a_text)
+		{
+			const auto key = Names::Normalize(a_text);
+			if (key.empty()) {
+				return nullptr;
+			}
+			std::vector<const Marker*> same;
+			for (const auto& marker : Markers()) {
+				if (marker.key == key) {
+					same.push_back(&marker);
+				}
+			}
+			if (same.empty()) {
+				return nullptr;
+			}
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			auto* here = player && player->GetParentCell() && !player->GetParentCell()->IsInteriorCell() ? player->GetWorldspace() : nullptr;
+			const auto rank = [&](const Marker* a_marker) {
+				return std::pair{ a_marker->world == here ? 0 : a_marker->world->GetFormID() == kTamriel ? 1 : 2, a_marker->ref->GetFormID() };
+			};
+			std::ranges::sort(same, [&](const Marker* a_lhs, const Marker* a_rhs) { return rank(a_lhs) < rank(a_rhs); });
+			for (std::size_t i = 1; i < same.size(); ++i) {
+				Print(std::format("jumpto: there is also a marker called '{}' in {} ({:08X})", same[i]->name, ShortName(same[i]->world), same[i]->ref->GetFormID()));
+			}
+			return same.front();
+		}
+
 		void SaveJump(RE::PlayerCharacter* a_player, std::string_view a_name)
 		{
 			std::string error;
@@ -840,7 +927,11 @@ namespace Jump
 			if (!store->Write(error)) {
 				Print(std::format("jumpto: saved for this session only: {}", error));
 			}
-			Print(std::format("jumpto: {} '{}'", replaced ? "replaced" : "saved", *name));
+			if (IsPlaceKey(Names::Normalize(*name))) {
+				Print(Names::SavedOverrideMessage(*name, replaced));
+			} else {
+				Print(std::format("jumpto: {} '{}'", replaced ? "replaced" : "saved", *name));
+			}
 			if ((place.interior ? place.cell.plugin : place.world.plugin).empty()) {
 				Print("  note: this cell or worldspace was created at runtime, so after a restart it may not be found again");
 			}
@@ -854,8 +945,15 @@ namespace Jump
 				Print("jumpto deletejump <name>: needs a name (jumpto listjumps)");
 				return;
 			}
-			const auto stored = store ? store->NameOf(name) : std::nullopt;
-			if (!store || !store->Remove(name)) {
+			auto stored = store ? store->NameOf(name) : std::nullopt;
+			if (store && !stored) {
+				// Spelled differently from how it was saved ("raven-rock" for "Raven Rock"): the override of a place.
+				if (const auto own = Names::FindOverride(SavedNames(), name); own && IsPlaceKey(Names::Normalize(*own))) {
+					stored = own;
+				}
+			}
+			const bool wasOverride = stored && IsPlaceKey(Names::Normalize(*stored));
+			if (!store || !store->Remove(stored ? std::string_view{ *stored } : name)) {
 				Print(std::format("jumpto: no saved jump is called '{}' (jumpto listjumps)", name));
 				return;
 			}
@@ -864,6 +962,9 @@ namespace Jump
 				Print(std::format("jumpto: deleted for this session only: {}", error));
 			}
 			Print(std::format("jumpto: deleted '{}'", stored ? *stored : std::string{ name }));
+			if (wasOverride) {
+				Print(Names::DefaultAgainMessage(*stored));
+			}
 		}
 
 		// "WhiterunBanneredMare" for an interior, "5,-3 Tamriel" for an exterior.
@@ -892,7 +993,7 @@ namespace Jump
 				Print(std::format("jumpto: {} saved jump{}", names.size(), names.size() == 1 ? "" : "s"));
 				for (const auto& n : names) {
 					const auto place = store->Get(n);
-					Print(std::format("  {:<{}}  {}", n, width, place ? Summary(*place) : ""));
+					Print(std::format("  {:<{}}  {}{}", n, width, place ? Summary(*place) : "", IsPlaceKey(Names::Normalize(n)) ? "  (your own spot for this place; jumpto reset " + n + ")" : ""));
 				}
 			}
 			if (const auto skipped = store->SkippedCount()) {
@@ -1221,11 +1322,195 @@ namespace Jump
 			});
 		}
 
+		// ---------- places by name ----------
+
+		void GoMarker(const Marker& a_marker)
+		{
+			Job job;
+			job.world = a_marker.world;
+			const auto* from = a_marker.target ? a_marker.target : a_marker.ref;
+			const auto  pos = from->GetPosition();
+			job.exact = RE::NiPoint3{ pos.x, pos.y, pos.z };
+			job.heading = from->GetAngleZ();
+			job.nearPoint = a_marker.target == nullptr;  // no fast travel target: the marker itself, checked for room
+			Print(std::format("jumpto: going to {} ({})", a_marker.name, a_marker.target ? "its fast travel target" : "the marker itself"));
+			GoExterior(job);
+		}
+
+		// A built-in place: a city is just inside its gate (as the city worldspace alone), another place is
+		// the map marker's fast travel target, read live, else the vanilla numbers.
+		void GoDefault(const Names::DefaultPlace& a_place)
+		{
+			auto* handler = RE::TESDataHandler::GetSingleton();
+			Job   job;
+			if (const auto* city = Names::CityOf(a_place)) {
+				job.world = RE::TESForm::LookupByID<RE::TESWorldSpace>(city->world);
+				if (!job.world) {
+					Print(Names::PluginNotLoadedMessage(a_place.name, a_place.plugin));
+					return;
+				}
+				const auto arrival = Entry::InsideArrival(ReadGates(*city, job.world), *city);
+				job.exact = RE::NiPoint3{ arrival.pos.x, arrival.pos.y, arrival.pos.z };
+				job.heading = arrival.heading;
+				Print(std::format("jumpto: going to {} (just inside its gate)", a_place.name));
+				GoExterior(job);
+				return;
+			}
+			if (!handler->LookupModByName(a_place.plugin)) {
+				Print(Names::PluginNotLoadedMessage(a_place.name, a_place.plugin));
+				return;
+			}
+			job.world = handler->LookupForm<RE::TESWorldSpace>(a_place.world, a_place.plugin);
+			if (!job.world) {
+				Print(std::format("jumpto: the worldspace of {} isn't in {}", a_place.name, a_place.plugin));
+				return;
+			}
+			Entry::Vec3 pos = a_place.position;
+			float       heading = a_place.heading;
+			if (auto* target = handler->LookupForm<RE::TESObjectREFR>(a_place.target, a_place.plugin); target && !target->IsDeleted()) {
+				const auto live = target->GetPosition();
+				pos = { live.x, live.y, live.z };
+				heading = Entry::WrapHeading(target->GetAngleZ());
+			} else {
+				SKSE::log::info("jumpto: {}: the fast travel target {:06X} isn't in memory; using the vanilla numbers", a_place.name, a_place.target);
+			}
+			job.exact = RE::NiPoint3{ pos.x, pos.y, pos.z };
+			job.heading = heading;
+			Print(std::format("jumpto: going to {}", a_place.name));
+			GoExterior(job);
+		}
+
+		void BackJump(std::string_view a_name);
+
+		// The user's own saved jump under a place's name.
+		void UseOverride(const std::string& a_stored)
+		{
+			Print(Names::UsingOwnMessage(a_stored));
+			BackJump(a_stored);
+		}
+
+		void ListPlaces(std::string_view a_text)
+		{
+			const auto names = SavedNames();
+			const auto mine = [&](std::string_view a_name) { return Names::FindOverride(names, a_name).has_value(); };
+			const auto key = Names::Normalize(a_text);
+			const auto line = [&](Names::Group a_group, std::string_view a_title) {
+				std::string text;
+				for (const auto& place : Names::Defaults()) {
+					if (place.group != a_group || (!key.empty() && Names::Normalize(place.name).find(key) == std::string::npos)) {
+						continue;
+					}
+					text += std::format("{}{}{}", text.empty() ? "" : ", ", place.name, mine(place.name) ? " (yours)" : "");
+				}
+				if (!text.empty()) {
+					Print(std::format("  {}: {}", a_title, text));
+				}
+				return !text.empty();
+			};
+			Print("jumpto: places (any map marker name works too, e.g. jumpto bleak falls barrow)");
+			const bool cities = line(Names::Group::kCity, "Cities");
+			const bool towns = line(Names::Group::kTown, "Towns and villages");
+			if (key.empty()) {
+				return;
+			}
+			std::vector<const Marker*> matching;
+			for (const auto& marker : Markers()) {
+				if (marker.key.find(key) != std::string::npos) {
+					matching.push_back(&marker);
+				}
+			}
+			std::ranges::sort(matching, {}, [](const Marker* a_marker) { return a_marker->key; });
+			constexpr std::size_t kMost = 40;
+			if (!matching.empty()) {
+				Print(std::format("  Map markers with '{}' in the name: {}", a_text, matching.size()));
+			}
+			for (std::size_t i = 0; i < matching.size() && i < kMost; ++i) {
+				Print(std::format("    {}{}  ({})", matching[i]->name, mine(matching[i]->name) ? " (yours)" : "", ShortName(matching[i]->world)));
+			}
+			if (matching.size() > kMost) {
+				Print(std::format("    ... and {} more (type more of the name)", matching.size() - kMost));
+			}
+			if (!cities && !towns && matching.empty()) {
+				Print(std::format("jumpto: no place has '{}' in its name", a_text));
+			}
+		}
+
+		void ResetOne(std::string_view a_name)
+		{
+			const auto name = Trim(a_name);
+			auto*      store = Saved();
+			if (name.empty()) {
+				Print("jumpto reset <place>: needs a place name (or 'all'); jumpto places lists them");
+				return;
+			}
+			const auto stored = Names::FindOverride(SavedNames(), name);
+			const bool known = Names::FindDefault(name) != nullptr || (Names::Normalize(name).size() > 0 && IsPlaceKey(Names::Normalize(name)));
+			if (stored && known && store && store->Remove(*stored)) {
+				std::string error;
+				if (!store->Write(error)) {
+					Print(std::format("jumpto: reset for this session only: {}", error));
+				}
+				Print(Names::BackToDefaultMessage(name));
+				return;
+			}
+			Print(known ? Names::AlreadyDefaultMessage(name) : Names::NotAPlaceMessage(name));
+		}
+
+		// The saved jumps that are overrides of a place.
+		std::vector<std::string> OverriddenPlaces()
+		{
+			return Names::Overrides(SavedNames(), [](const std::string& a_key) { return IsPlaceKey(a_key); });
+		}
+
+		void ResetAll(Names::ResetConfirm::Action a_action)
+		{
+			const auto overrides = OverriddenPlaces();
+			if (overrides.empty()) {
+				g_reset.Cancel();
+				Print("jumpto: no place has your own spot; every place uses its default");
+				return;
+			}
+			std::string list;
+			for (const auto& name : overrides) {
+				list += std::format("{}'{}'", list.empty() ? "" : ", ", name);
+			}
+			if (a_action == Names::ResetConfirm::Action::kList) {
+				Print(std::format("jumpto: reset all would delete your own spots for: {}", list));
+				Print("jumpto: run 'jumpto reset all' again, as the very next jumpto command, to do it (your other saved jumps are not touched)");
+				return;
+			}
+			auto*       store = Saved();
+			std::size_t removed = 0;
+			for (const auto& name : overrides) {
+				removed += store && store->Remove(name);
+			}
+			std::string error;
+			if (store && !store->Write(error)) {
+				Print(std::format("jumpto: reset for this session only: {}", error));
+			}
+			Print(std::format("jumpto: {} place{} back to the default: {}", removed, removed == 1 ? " is" : "s are", list));
+		}
+
 		void BackJump(std::string_view a_name)
 		{
 			auto*      store = Saved();
-			const auto place = store ? store->Get(Trim(a_name)) : std::nullopt;
+			auto       place = store ? store->Get(Trim(a_name)) : std::nullopt;
+			if (!place && store) {
+				// Spelled differently from how it was saved ("raven-rock" for "Raven Rock"): an override of a place.
+				if (const auto stored = Names::FindOverride(SavedNames(), a_name); stored && IsPlaceKey(Names::Normalize(*stored))) {
+					place = store->Get(*stored);
+				}
+			}
 			if (!place) {
+				// No saved jump of that name: a place by its name is its default.
+				if (const auto* def = Names::FindDefault(a_name)) {
+					GoDefault(*def);
+					return;
+				}
+				if (const auto* marker = PickMarker(a_name)) {
+					GoMarker(*marker);
+					return;
+				}
 				Print(std::format("jumpto: no saved jump is called '{}' (jumpto listjumps)", Trim(a_name)));
 				return;
 			}
@@ -1274,10 +1559,13 @@ namespace Jump
 			Print("  worldspace: form ID or editor ID, e.g. jumpto 12,5:DLC2SolstheimWorld");
 			Print("jumpto <worldspace>          a worldspace alone: Solstheim = Raven Rock, Tamriel = Whiterun's gate, a city = inside its gate,");
 			Print("                             any other = its entrance (jumpto :DLC2SolstheimWorld works too)");
+			Print("jumpto <place>               a place by its name: whiterun, winterhold, raven rock, ... or any map marker's name");
+			Print("jumpto places [text]         the built-in places (and map markers matching text)");
 			Print("jumpto whereami              your position, cell and worldspace, and the jumpto line back here");
 			Print("jumpto save <name>           remember where you are     jumpto back <name>   go there again");
 			Print("jumpto listjumps [text]      saved jumps (with text in their name)   jumpto showjump <name>   where one is");
 			Print("jumpto deletejump <name>     forget a saved jump (also removejump)");
+			Print("  jumpto save whiterun = your own Whiterun instead of the default;  jumpto reset whiterun | reset all  = the default again");
 			Print("  Lands a few units above the open spot nearest the cell's center, in god mode until you touch the ground.");
 		}
 	}
@@ -1285,6 +1573,10 @@ namespace Jump
 	void Command(std::string_view a_args)
 	{
 		const auto text = Trim(a_args);
+		// "reset all" asks to be run twice in a row: every jumpto command goes through this.
+		const auto firstSplit = text.find_first_of(" \t");
+		const bool isResetAll = EqualsNoCase(text.substr(0, firstSplit), "reset") && firstSplit != std::string_view::npos && EqualsNoCase(Trim(text.substr(firstSplit)), "all");
+		const auto resetAction = g_reset.OnCommand(isResetAll);
 		if (text.empty() || text == "?" || EqualsNoCase(text, "help")) {
 			Usage();
 			return;
@@ -1322,6 +1614,18 @@ namespace Jump
 			DeleteJump(rest);
 			return;
 		}
+		if (EqualsNoCase(word, "places")) {
+			ListPlaces(rest);
+			return;
+		}
+		if (EqualsNoCase(word, "reset")) {
+			if (isResetAll) {
+				ResetAll(resetAction);
+			} else {
+				ResetOne(rest);
+			}
+			return;
+		}
 
 		const auto target = Parse::Split(text);
 		const auto [where, worldText, hasColon] = target;
@@ -1348,18 +1652,66 @@ namespace Jump
 			job.world = world ? world : current ? current : Tamriel();
 			std::tie(job.x, job.y) = *coords;
 		} else {
-			auto* cell = where.empty() ? nullptr : FindCell(where);
-			if (!cell) {
-				// A worldspace named alone (a cell with the same editor ID would have won above).
-				if (!hasColon) {
-					if (auto* alone = where.empty() ? nullptr : FindWorld(where)) {
-						WorldAlone(alone, where);
-						return;
+			RE::TESObjectCELL* cell = nullptr;
+			if (!hasColon && !where.empty()) {
+				// X,Y was tried above. Now: your own spot for a place, a built-in place, a cell, a map marker
+				// by its displayed name, a worldspace alone.
+				const auto                        names = SavedNames();
+				const Names::DefaultPlace*        place = nullptr;
+				const Marker*                     marker = nullptr;
+				RE::TESWorldSpace*                alone = nullptr;
+				std::optional<std::string>        own;
+				const auto kind = Names::Decide(
+					false,
+					[&] {
+						place = Names::FindDefault(where);
+						own = place ? Names::FindOverride(names, where) : std::nullopt;
+						return own.has_value();
+					},
+					[&] { return place != nullptr; },
+					[&] {
+						cell = FindCell(where);
+						return cell != nullptr;
+					},
+					[&] {
+						marker = PickMarker(where);
+						return marker != nullptr;
+					},
+					[&] {
+						alone = FindWorld(where);
+						return alone != nullptr;
+					});
+				switch (kind) {
+				case Names::Target::kOverride:
+					UseOverride(*own);
+					return;
+				case Names::Target::kDefault:
+					GoDefault(*place);
+					return;
+				case Names::Target::kMarker:
+					if (const auto mine = Names::FindOverride(names, where)) {
+						UseOverride(*mine);
+					} else {
+						GoMarker(*marker);
 					}
+					return;
+				case Names::Target::kWorld:
+					WorldAlone(alone, where);
+					return;
+				case Names::Target::kCell:
+					break;
+				default:
+					Print(std::format("jumpto: '{}' isn't X,Y, a place or map marker name, and no cell has that form ID or editor ID{}", where,
+						Parse::FormId(where) ? " (an exterior cell's form only exists while it's loaded: use its X,Y)" : ""));
+					return;
 				}
-				Print(std::format("jumpto: '{}' isn't X,Y, and no cell has that form ID or editor ID{}", where,
-					Parse::FormId(where) ? " (an exterior cell's form only exists while it's loaded: use its X,Y)" : ""));
-				return;
+			} else {
+				cell = where.empty() ? nullptr : FindCell(where);
+				if (!cell) {
+					Print(std::format("jumpto: '{}' isn't X,Y, and no cell has that form ID or editor ID{}", where,
+						Parse::FormId(where) ? " (an exterior cell's form only exists while it's loaded: use its X,Y)" : ""));
+					return;
+				}
 			}
 			if (cell->IsInteriorCell()) {
 				if (world) {
@@ -1391,6 +1743,8 @@ namespace Jump
 	void OnGameChange()
 	{
 		++g_epoch;
+		g_markers.clear();  // the forms of the old game are gone
+		g_markersBuilt = false;
 		if (g_job) {
 			GodMode() = g_job->godBefore;
 			SKSE::log::info("jumpto: a game was loaded or started during a jump; the jump is dropped and god mode is back to {}", g_job->godBefore ? "on" : "off");

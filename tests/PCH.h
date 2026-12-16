@@ -10,6 +10,7 @@
 #include <format>
 #include <optional>
 #include <array>
+#include <functional>
 #include <span>
 #include <tuple>
 #include <cmath>

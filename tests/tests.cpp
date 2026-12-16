@@ -1,6 +1,7 @@
 // Unit tests for jumpto's argument parsing (no game needed). Run by ctest, or: build\jumpto_tests.exe
 
 #include "Entry.h"
+#include "Names.h"
 #include "Parse.h"
 #include "Places.h"
 
@@ -376,6 +377,87 @@ int main()
 			Check(content == text, "the file is unchanged");
 		}
 		std::filesystem::remove_all(dir, ec);
+	}
+
+
+	// Places by their real names.
+	{
+		Check(Names::Normalize("Shor's Stone") == "shorsstone" && Names::Normalize("shors stone") == "shorsstone" && Names::Normalize("SHORS-STONE") == "shorsstone", "names ignore case, spaces, hyphens and apostrophes");
+		Check(Names::Normalize("Shor\xE2\x80\x99s Stone") == "shorsstone" && Names::Normalize("Raven-Rock") == "ravenrock" && Names::Normalize("  Dragon_Bridge ") == "dragonbridge", "curly apostrophes, hyphens, underscores");
+		Check(Names::Normalize("").empty() && Names::Normalize(" - ' ").empty(), "nothing left is empty");
+
+		const auto defaults = Names::Defaults();
+		Check(defaults.size() == 21, "21 built-in places");
+		std::vector<std::string> keys;
+		for (const auto& place : defaults) {
+			keys.push_back(Names::Normalize(place.name));
+		}
+		std::ranges::sort(keys);
+		Check(std::ranges::adjacent_find(keys) == keys.end(), "place names are unique");
+		for (const auto name : { "whiterun"sv, "Solitude"sv, "WINDHELM"sv, "riften"sv, "Markarth"sv }) {
+			const auto* place = Names::FindDefault(name);
+			Check(place && place->group == Names::Group::kCity && Names::CityOf(*place), std::format("{} is a city", name));
+		}
+		for (const auto name : { "winterhold"sv, "dawnstar"sv, "falkreath"sv, "morthal"sv, "riverwood"sv, "rorikstead"sv, "ivarstead"sv, "dragon bridge"sv, "karthwasten"sv, "shors stone"sv, "kynesgrove"sv, "helgen"sv,
+				 "college of winterhold"sv, "raven rock"sv, "skaal village"sv, "tel mithryn"sv }) {
+			const auto* place = Names::FindDefault(name);
+			Check(place && place->group == Names::Group::kTown && !Names::CityOf(*place) && place->target != 0, std::format("{} is a town with a fast travel target", name));
+		}
+		Check(Names::FindDefault("Raven-Rock") && Names::FindDefault("Raven-Rock")->plugin == "Dragonborn.esm" && Names::FindDefault("Raven-Rock")->world == 0x800, "Raven-Rock is in Dragonborn, worldspace 000800");
+		Check(Names::FindDefault("Raven-Rock")->position.x == Entry::kRavenRockPosition.x && Names::FindDefault("Raven-Rock")->heading == Entry::kRavenRockHeading, "Raven Rock uses the same numbers as Solstheim alone");
+		Check(Names::FindDefault("Winterhold")->target == 0x09F289 && Names::FindDefault("Winterhold")->position.x == 109883.578125f && std::abs(Names::FindDefault("Winterhold")->heading - 0.2312f) < 1e-3f, "Winterhold's vanilla numbers");
+		Check(Names::FindDefault("tel mithryn")->target == 0x01D75F && Names::FindDefault("skaal village")->target == 0x01DFBF, "the Solstheim places");
+		Check(!Names::FindDefault("") && !Names::FindDefault("bleak falls barrow") && !Names::FindDefault("whiterunexterior01") && !Names::FindDefault("white"), "other text is not a place");
+		Check(Names::Defaults()[0].name == "Whiterun" && Names::Defaults()[4].name == "Markarth" && Names::Defaults()[5].group == Names::Group::kTown, "cities first");
+
+		// Overrides: a saved jump named like a place.
+		const std::vector<std::string> saved{ "My house", "Raven Rock", "whiterun", "Bleak Falls Barrow" };
+		Check(Names::FindOverride(saved, "raven-rock") == "Raven Rock" && Names::FindOverride(saved, "WHITERUN") == "whiterun", "an override is found ignoring case, spaces and hyphens");
+		Check(!Names::FindOverride(saved, "Riften") && !Names::FindOverride(saved, "") && !Names::FindOverride(saved, "my  hou"), "no override for other names");
+		const auto overrides = Names::Overrides(saved, [](const std::string& a_key) { return Names::FindDefault(a_key) != nullptr || a_key == "bleakfallsbarrow"; });
+		Check(overrides == std::vector<std::string>{ "Raven Rock", "whiterun", "Bleak Falls Barrow" }, "reset all touches only overrides of places, never other saved jumps");
+
+		// The order of reading an argument.
+		{
+			std::string trace;
+			const auto  step = [&](const char* a_name, bool a_result) {
+				return [&trace, a_name, a_result] {
+					trace += a_name;
+					return a_result;
+				};
+			};
+			auto order = [&](bool a_coords, bool o, bool d, bool c, bool m, bool w) {
+				trace.clear();
+				return Names::Decide(a_coords, step("o", o), step("d", d), step("c", c), step("m", m), step("w", w));
+			};
+			Check(order(true, true, true, true, true, true) == Names::Target::kCoordinates && trace.empty(), "X,Y first, nothing else is looked at");
+			Check(order(false, true, true, true, true, true) == Names::Target::kOverride && trace == "o", "your override before the default place");
+			Check(order(false, false, true, true, true, true) == Names::Target::kDefault && trace == "od", "a default place before a cell");
+			Check(order(false, false, false, true, true, true) == Names::Target::kCell && trace == "odc", "a cell before a map marker");
+			Check(order(false, false, false, false, true, true) == Names::Target::kMarker && trace == "odcm", "a map marker before a worldspace");
+			Check(order(false, false, false, false, false, true) == Names::Target::kWorld && trace == "odcmw", "a worldspace alone last");
+			Check(order(false, false, false, false, false, false) == Names::Target::kNothing, "nothing");
+		}
+
+		// reset all: list first, do it only if it is the very next command.
+		{
+			using Action = Names::ResetConfirm::Action;
+			Names::ResetConfirm confirm;
+			Check(confirm.OnCommand(false) == Action::kNone && !confirm.Armed(), "an ordinary command does nothing");
+			Check(confirm.OnCommand(true) == Action::kList && confirm.Armed(), "the first reset all only lists");
+			Check(confirm.OnCommand(true) == Action::kDo && !confirm.Armed(), "the very next reset all does it");
+			Check(confirm.OnCommand(true) == Action::kList, "and a third asks again");
+			Check(confirm.OnCommand(false) == Action::kNone && !confirm.Armed() && confirm.OnCommand(true) == Action::kList, "another command in between cancels");
+			confirm.Cancel();
+			Check(!confirm.Armed() && confirm.OnCommand(true) == Action::kList, "nothing to list: no confirmation is pending");
+		}
+
+		// Messages.
+		Check(Names::SavedOverrideMessage("whiterun", false) == "jumpto: saved 'whiterun' (used instead of the default; 'jumpto reset whiterun' brings the default back)", "the save message");
+		Check(Names::UsingOwnMessage("whiterun") == "jumpto: using your own 'whiterun'" && Names::BackToDefaultMessage("whiterun") == "jumpto: 'whiterun' is back to the default" &&
+				  Names::AlreadyDefaultMessage("whiterun") == "jumpto: 'whiterun' already uses the default", "using, reset and already-default messages");
+		Check(Names::NotAPlaceMessage("my house").find("deletejump") != std::string::npos && Names::DefaultAgainMessage("whiterun").find("default") != std::string::npos, "not-a-place and delete messages");
+		Check(Names::PluginNotLoadedMessage("Raven Rock", "Dragonborn.esm") == "jumpto: Raven Rock is in Dragonborn.esm, which isn't loaded", "plugin not loaded");
 	}
 
 	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);

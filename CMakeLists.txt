@@ -43,6 +43,7 @@ add_commonlibsse_plugin(${PROJECT_NAME}
 		src/main.cpp
 		src/ConsoleHook.cpp
 		src/Entry.cpp
+		src/Names.cpp
 		src/Jump.cpp
 		src/Parse.cpp
 		src/Places.cpp
@@ -57,7 +58,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/i
 
 # Unit tests for the argument parsing (no game needed).
 enable_testing()
-add_executable(jumpto_tests tests/tests.cpp src/Parse.cpp src/Places.cpp src/Entry.cpp)
+add_executable(jumpto_tests tests/tests.cpp src/Parse.cpp src/Places.cpp src/Entry.cpp src/Names.cpp)
 target_link_libraries(jumpto_tests PRIVATE nlohmann_json::nlohmann_json)
 target_compile_features(jumpto_tests PRIVATE cxx_std_23)
 target_precompile_headers(jumpto_tests PRIVATE tests/PCH.h)
