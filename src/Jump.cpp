@@ -1,5 +1,6 @@
 #include "Jump.h"
 
+#include "Entry.h"
 #include "Parse.h"
 #include "Places.h"
 
@@ -19,13 +20,14 @@ namespace Jump
 		constexpr float      kGridStep = 128.0f;       // spacing of the spots tried around the center
 		constexpr float      kRayTop = 50000.0f;       // above the highest ground in any worldspace
 		constexpr float      kRayBottom = -50000.0f;
+		constexpr float      kNearRange = 600.0f;      // a search around a known point looks this far above and below it
 		constexpr float      kMinNormalZ = 0.7f;       // walkable: up to about 45 degrees
 		constexpr float      kClearance = 70.0f;       // room around the spot at body height
 		constexpr auto       kSettle = 1500ms;         // after the cell attaches, for objects' collision to load
 		constexpr auto       kStable = 500ms;          // and no new 3D loaded for this long
 		constexpr auto       kSettleMax = 8s;
-		constexpr auto       kLoadTimeout = 60s;
-		constexpr auto       kLandTimeout = 30s;
+		constexpr auto       kLoadTimeout = 60s;        // the old way in (a marker first, then cow)
+		constexpr auto       kDirectLoadTimeout = 30s;  // the direct move: the game loads synchronously, so this is a safety net
 		constexpr RE::FormID kTamriel = 0x3C;
 
 		void Print(std::string_view a_line)
@@ -89,6 +91,13 @@ namespace Jump
 			return text;
 		}
 
+		// The editor ID, else the form ID: how the messages name a worldspace.
+		std::string ShortName(const RE::TESForm* a_form)
+		{
+			const auto* edid = a_form->GetFormEditorID();
+			return edid && *edid ? std::string{ edid } : std::format("{:08X}", a_form->GetFormID());
+		}
+
 		// Runs a console command line (cow, coc) as the console would.
 		void RunConsole(const std::string& a_line)
 		{
@@ -101,6 +110,145 @@ namespace Jump
 			script->SetCommand(a_line);
 			script->CompileAndRun(RE::PlayerCharacter::GetSingleton());
 			delete script;
+		}
+
+		// ---------- the direct move: one complete destination handed to the game ----------
+		//
+		// The game's own movers (doors, fast travel, Papyrus MoveTo on the player) all build a
+		// PLAYER_TARGET_LOC and give it to AE ID 40442, which stores it; next frame the game processes
+		// it (AE 40438) with one loading screen, into a worldspace that isn't loaded yet too. Verified
+		// by disassembly on 1.6.1170 and 1.7.104 (same IDs): the Papyrus mover (AE 56626) is the
+		// template for a destination with no door.
+
+		using QueueFn = void(RE::PlayerCharacter*, RE::PLAYER_TARGET_LOC*);
+		using LoadCellFn = RE::TESObjectCELL*(RE::TESWorldSpace*, std::int32_t, std::int32_t);
+
+		struct DirectApi
+		{
+			bool                ok{ false };
+			QueueFn*            queue{ nullptr };
+			LoadCellFn*         loadCell{ nullptr };
+			const RE::RefHandle* nullHandle{ nullptr };
+		};
+
+		bool CodeMatches(std::uintptr_t a_address, bool (*a_matcher)(const std::uint8_t*, std::size_t), std::string_view a_what)
+		{
+			constexpr std::size_t size = 0x98;
+			if (!a_matcher(reinterpret_cast<const std::uint8_t*>(a_address), size)) {
+				SKSE::log::warn("jumpto: the code of {} at {:X} isn't what was checked", a_what, a_address);
+				return false;
+			}
+			return true;
+		}
+
+		const DirectApi& Direct()
+		{
+			static const DirectApi api = [] {
+				DirectApi result;
+				if (REL::Module::get().version() < SKSE::RUNTIME_SSE_1_6_1130) {
+					SKSE::log::info("jumpto: direct moves need game 1.6.1130 or later (this is {}); other worldspaces are entered by a marker first, then cow",
+						REL::Module::get().version().string());
+					return result;
+				}
+				const auto queue = REL::Relocation<std::uintptr_t>{ REL::ID(40442) }.address();
+				const auto loadCell = REL::Relocation<std::uintptr_t>{ REL::ID(20460) }.address();
+				if (!CodeMatches(queue, Entry::MatchesQueuePrologue, "the player's queued move (AE 40442)") ||
+					!CodeMatches(loadCell, Entry::MatchesLoadCellPrologue, "the exterior cell loader (AE 20460)")) {
+					SKSE::log::info("jumpto: direct moves are off; other worldspaces are entered by a marker first, then cow");
+					return result;
+				}
+				result.queue = reinterpret_cast<QueueFn*>(queue);
+				result.loadCell = reinterpret_cast<LoadCellFn*>(loadCell);
+				result.nullHandle = reinterpret_cast<const RE::RefHandle*>(REL::Relocation<std::uintptr_t>{ REL::ID(400312) }.address());
+				result.ok = true;
+				SKSE::log::info("jumpto: direct moves are on (AE 40442 at {:X}, 20460 at {:X})", queue, loadCell);
+				return result;
+			}();
+			return api;
+		}
+
+		// The bracket the game puts around loading an exterior cell from a running game (cow does too).
+		class MasterFileLoadPause
+		{
+		public:
+			MasterFileLoadPause()
+			{
+				if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->GetParentCell()) {
+					if (auto* tes = RE::TES::GetSingleton()) {
+						_tes = tes;
+						_tes->CancelMasterFileLoads();
+					}
+				}
+			}
+			~MasterFileLoadPause()
+			{
+				if (_tes) {
+					_tes->ResumeMasterFileLoads();
+				}
+			}
+			MasterFileLoadPause(const MasterFileLoadPause&) = delete;
+			MasterFileLoadPause& operator=(const MasterFileLoadPause&) = delete;
+
+		private:
+			RE::TES* _tes{ nullptr };
+		};
+
+		// Does the worldspace have a CELL record at this grid? nullopt: can't tell (no direct API).
+		// The game's get-or-load: a grid with no record gives null and creates nothing.
+		std::optional<bool> CellExists(RE::TESWorldSpace* a_world, std::int32_t a_x, std::int32_t a_y)
+		{
+			const auto& api = Direct();
+			if (!api.ok) {
+				return std::nullopt;
+			}
+			const MasterFileLoadPause pause;
+			return api.loadCell(a_world, a_x, a_y) != nullptr;
+		}
+
+		// The default land height of the worldspace (its parent's, if it takes the parent's land data).
+		float DefaultLandHeight(const RE::TESWorldSpace* a_world)
+		{
+			while (a_world->parentWorld && a_world->parentUseFlags.any(RE::TESWorldSpace::ParentUseFlag::kUseLandData)) {
+				a_world = a_world->parentWorld;
+			}
+			const auto height = a_world->defaultLandHeight;
+			return std::isfinite(height) ? height : -27000.0f;
+		}
+
+		// Hands the game one complete destination: an exterior (a_world) or an interior, the position and
+		// heading. What it needs, as the game's own callers set it (AE 56626, fast travel 22612, doors 17924):
+		//   isValid = true            (40438 does nothing for an invalid one)
+		//   arrivalFunc = null        (40438 tests it; a door sets its arrival function, Papyrus and fast travel don't)
+		//   fastTravelMarker, furnitureRef = the game's null handle (a null one skips the marker branch)
+		//   resetWeather = true       (as fast travel and Papyrus; passed on to the move)
+		//   allowAutoSave = false     (only read when a fast travel marker is set, for a notification)
+		// Interior: ProcessLists::updateActorsInPlayerCell, as the door code does for an interior destination.
+		bool QueueMove(RE::TESWorldSpace* a_world, RE::TESObjectCELL* a_interior, const RE::NiPoint3& a_pos, float a_heading)
+		{
+			const auto& api = Direct();
+			auto*       player = RE::PlayerCharacter::GetSingleton();
+			if (!api.ok || !player) {
+				return false;
+			}
+			RE::PLAYER_TARGET_LOC loc{};
+			loc.world = a_interior ? nullptr : a_world;
+			loc.interior = a_interior;
+			loc.location = a_pos;
+			loc.angle = { 0.0f, 0.0f, a_heading };
+			loc.arrivalFunc = nullptr;
+			loc.arrivalFuncData = 0;
+			loc.furnitureRef = *api.nullHandle;
+			loc.fastTravelMarker = *api.nullHandle;
+			loc.resetWeather = true;
+			loc.allowAutoSave = false;
+			loc.isValid = true;
+			if (a_interior) {
+				if (auto* lists = RE::ProcessLists::GetSingleton()) {
+					lists->updateActorsInPlayerCell = true;
+				}
+			}
+			api.queue(player, &loc);
+			return true;
 		}
 
 		// ---------- finding the spot ----------
@@ -166,10 +314,34 @@ namespace Jump
 			}
 		}
 
-		// Puts the player a few units above the highest ground of the open spot nearest the cell's
-		// center: spots on a 128-unit grid, nearest first; at each, the first surface a ray from far
-		// above meets (the highest one there) must be walkable, not a tree, and have room around it.
-		void PlaceInExterior(RE::PlayerCharacter* a_player, RE::TESObjectCELL* a_cell, std::int32_t a_x, std::int32_t a_y)
+		std::size_t CountReferences(const RE::TESObjectCELL* a_cell)
+		{
+			std::size_t count = 0;
+			a_cell->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+				count += a_ref != nullptr;
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+			return count;
+		}
+
+		// The surface under a spot: the first a ray meets coming down from far above (the highest one
+		// there), or, around a known height, the first within kNearRange of it (so a roof or a cliff above
+		// isn't taken for the ground), falling back to the whole column.
+		std::optional<Hit> Surface(RE::bhkWorld* a_world, const RE::CFilter& a_filter, float a_x, float a_y, std::optional<float> a_aroundZ)
+		{
+			if (a_aroundZ) {
+				if (const auto hit = Ray(a_world, a_filter, { a_x, a_y, *a_aroundZ + kNearRange }, { a_x, a_y, *a_aroundZ - kNearRange })) {
+					return hit;
+				}
+			}
+			return Ray(a_world, a_filter, { a_x, a_y, kRayTop }, { a_x, a_y, kRayBottom });
+		}
+
+		// Puts the player a few units above the highest ground of the open spot nearest a_center (the
+		// cell's center, or a known point with a_aroundZ): spots on a 128-unit grid inside the cell,
+		// nearest first; at each, the surface must be walkable, not a tree, and have room around it.
+		void PlaceInExterior(RE::PlayerCharacter* a_player, RE::TESObjectCELL* a_cell, float a_minX, float a_minY, const RE::NiPoint3& a_center,
+			std::optional<float> a_aroundZ)
 		{
 			auto* world = a_cell->GetbhkWorld();
 			if (!world) {
@@ -179,21 +351,18 @@ namespace Jump
 			RE::CFilter filter;
 			a_player->GetCollisionFilterInfo(filter);
 
-			const float        minX = static_cast<float>(a_x) * kCellSize;
-			const float        minY = static_cast<float>(a_y) * kCellSize;
-			const RE::NiPoint3 center{ minX + kCellSize / 2, minY + kCellSize / 2, 0 };
 			std::vector<RE::NiPoint3> spots;
-			for (float x = minX + kGridStep / 2; x < minX + kCellSize; x += kGridStep) {
-				for (float y = minY + kGridStep / 2; y < minY + kCellSize; y += kGridStep) {
+			for (float x = a_minX + kGridStep / 2; x < a_minX + kCellSize; x += kGridStep) {
+				for (float y = a_minY + kGridStep / 2; y < a_minY + kCellSize; y += kGridStep) {
 					spots.push_back({ x, y, 0 });
 				}
 			}
-			std::ranges::sort(spots, {}, [&](const RE::NiPoint3& a_spot) { return a_spot.GetSquaredDistance(center); });
+			std::ranges::sort(spots, {}, [&](const RE::NiPoint3& a_spot) { return std::hypot(a_spot.x - a_center.x, a_spot.y - a_center.y); });
 
 			std::optional<Hit> chosen;
 			std::optional<Hit> nearest;  // fallback: the highest ground of the spot nearest the center
 			for (const auto& spot : spots) {
-				const auto hit = Ray(world, filter, { spot.x, spot.y, kRayTop }, { spot.x, spot.y, kRayBottom });
+				const auto hit = Surface(world, filter, spot.x, spot.y, a_aroundZ);
 				if (!hit) {
 					continue;
 				}
@@ -209,32 +378,82 @@ namespace Jump
 			if (!chosen) {
 				chosen = nearest;
 			}
+			const bool hasWater = a_cell->cellFlags.all(RE::TESObjectCELL::Flag::kHasWater);
 			if (!chosen) {
+				// No collision to stand on (a cell with no land): open water is still somewhere to land.
+				if (hasWater) {
+					const RE::NiPoint3 pos{ a_center.x, a_center.y, a_cell->GetExteriorWaterHeight() + kAboveGround };
+					a_player->SetPosition(pos, true);
+					Print(std::format("jumpto: no ground in this cell; placed on the water at {:.0f}, {:.0f}, {:.0f}", pos.x, pos.y, pos.z));
+					if (Entry::LooksLikeOpenSea(true, CountReferences(a_cell))) {
+						Print("jumpto: this looks like open sea");
+					}
+					return;
+				}
 				Print("jumpto: no ground found in the cell; staying where the game put you");
 				return;
 			}
 
 			auto       pos = chosen->pos;
-			const bool water = a_cell->cellFlags.all(RE::TESObjectCELL::Flag::kHasWater) && a_cell->GetExteriorWaterHeight() > pos.z;
+			const bool water = hasWater && a_cell->GetExteriorWaterHeight() > pos.z;
 			if (water) {
 				pos.z = a_cell->GetExteriorWaterHeight();
 			}
 			pos.z += kAboveGround;
 			a_player->SetPosition(pos, true);
 
-			const auto distance = std::hypot(pos.x - center.x, pos.y - center.y);
-			Print(std::format("jumpto: placed {:.0f} units from the cell's center, on {} at {:.0f}, {:.0f}, {:.0f}{}",
-				distance, water ? "the water" : LayerName(chosen->layer), pos.x, pos.y, pos.z,
+			const auto distance = std::hypot(pos.x - a_center.x, pos.y - a_center.y);
+			Print(std::format("jumpto: placed {:.0f} units from the {}, on {} at {:.0f}, {:.0f}, {:.0f}{}", distance,
+				a_aroundZ ? "spot" : "cell's center", water ? "the water" : LayerName(chosen->layer), pos.x, pos.y, pos.z,
 				open ? "" : " (no open spot found; this is the highest point nearest the center)"));
+			if (water && Entry::LooksLikeOpenSea(true, CountReferences(a_cell))) {
+				Print("jumpto: this looks like open sea");
+			}
+		}
+
+		// A known point (a marker, a saved spot in a city the open-cities mod rebuilt): used as it is if
+		// it stands on walkable ground with room above and around it; if it is buried or blocked, the
+		// nearest open spot to THAT point. Returns false only when there is no collision to check.
+		bool PlaceAtPoint(RE::PlayerCharacter* a_player, RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_point)
+		{
+			auto* world = a_cell->GetbhkWorld();
+			if (!world) {
+				return false;
+			}
+			RE::CFilter filter;
+			a_player->GetCollisionFilterInfo(filter);
+			const auto ground = Ray(world, filter, { a_point.x, a_point.y, a_point.z + 150.0f }, { a_point.x, a_point.y, a_point.z - 300.0f });
+			const bool standing = ground && ground->normalZ >= kMinNormalZ && std::abs(ground->pos.z - a_point.z) <= 120.0f;
+			const bool headroom = standing && !Ray(world, filter, { a_point.x, a_point.y, ground->pos.z + 10.0f }, { a_point.x, a_point.y, ground->pos.z + 200.0f });
+			if (standing && headroom && Open(world, filter, ground->pos)) {
+				a_player->SetPosition({ a_point.x, a_point.y, std::max(a_point.z, ground->pos.z) + Entry::kAboveSavedSpot }, true);
+				Print(std::format("jumpto: at {:.0f}, {:.0f}, {:.0f}", a_point.x, a_point.y, a_point.z));
+				return true;
+			}
+			Print("jumpto: that spot is buried or blocked here; looking for the nearest open spot to it");
+			const auto* coords = a_cell->GetCoordinates();
+			const float minX = coords ? static_cast<float>(coords->cellX) * kCellSize : static_cast<float>(Entry::GridOf(a_point.x)) * kCellSize;
+			const float minY = coords ? static_cast<float>(coords->cellY) * kCellSize : static_cast<float>(Entry::GridOf(a_point.y)) * kCellSize;
+			PlaceInExterior(a_player, a_cell, minX, minY, a_point, a_point.z);
+			return true;
 		}
 
 		// ---------- the jump, frame by frame ----------
 
 		enum class Phase
 		{
-			Entering,  // another worldspace: waiting to arrive at its anchor reference (as a boat or door would)
+			Entering,  // another worldspace, old way: waiting to arrive at its anchor reference (as a boat or door would)
 			Loading,   // waiting for the target cell to attach and its objects' collision to load
 			Landing,  // placed; god mode until the player touches the ground
+		};
+
+		// Where the player was when the jump started: where a jump that fails to arrive returns to.
+		struct Origin
+		{
+			RE::TESWorldSpace* world{ nullptr };
+			RE::TESObjectCELL* interior{ nullptr };
+			RE::NiPoint3       pos;
+			float              heading{ 0 };
 		};
 
 		struct Job
@@ -244,8 +463,14 @@ namespace Jump
 			std::int32_t       x{ 0 };
 			std::int32_t       y{ 0 };
 			RE::TESObjectCELL* interior{ nullptr };  // interior target
-			std::optional<RE::NiPoint3> exact;       // jumpto back: this spot, not the open-spot search
-			std::string        cow;  // exteriors: the in-worldspace move, run once the worldspace is entered
+			std::optional<RE::NiPoint3> exact;       // jumpto back, a marker: this spot, not the open-spot search
+			bool               nearPoint{ false };   // exact is checked first; buried or blocked: the nearest open spot to it
+			bool               direct{ false };      // moved with the direct queue (so a failed jump can return)
+			bool               returning{ false };   // this is the way back after a failed jump
+			std::optional<Origin> origin;
+			std::string        cow;  // the old way: the in-worldspace move, run once the worldspace is entered
+			Clock::duration    loadTimeout{ kLoadTimeout };
+			std::int64_t       landLimitMs{ Entry::kLandLimitMs };
 			Clock::time_point  lastReport;
 			float              heading{ 0 };
 			bool               godBefore{ false };
@@ -256,9 +481,12 @@ namespace Jump
 			Clock::time_point  loaded3DChanged;
 			Clock::time_point  placedAt;
 			int                groundedFrames{ 0 };
+			int                corrections{ 0 };
+			Clock::time_point  lastCorrection;
 		};
 
 		std::optional<Job> g_job;
+		unsigned           g_epoch = 0;  // changes when a save is loaded or a new game starts: queued moves of the old one are dropped
 
 		bool AtTarget(const Job& a_job, RE::PlayerCharacter* a_player, RE::TESObjectCELL* a_cell)
 		{
@@ -287,6 +515,47 @@ namespace Jump
 			GodMode() = a_job.godBefore;
 			Print(a_job.godBefore ? "jumpto: landed (god mode stays on, as it was before)" : "jumpto: landed; god mode off");
 			g_job.reset();
+		}
+
+		// Runs a queued move on the main thread, unless a save was loaded since.
+		void QueueTask(unsigned a_epoch, std::function<void()> a_move)
+		{
+			SKSE::GetTaskInterface()->AddTask([a_epoch, move = std::move(a_move)] {
+				if (a_epoch == g_epoch) {
+					move();
+				}
+			});
+		}
+
+		// The jump didn't arrive: back to where it started with the same direct move (once), else stay.
+		void TimedOut(Job& a_job, Clock::time_point a_now, const std::string& a_what)
+		{
+			if (a_job.direct && !a_job.returning && a_job.origin && Direct().ok) {
+				Print(std::format("jumpto: {}; taking you back to where you started", a_what));
+				const auto origin = *a_job.origin;
+				Job        back;
+				back.phase = Phase::Loading;
+				back.world = origin.world;
+				back.interior = origin.interior;
+				back.x = Entry::GridOf(origin.pos.x);
+				back.y = Entry::GridOf(origin.pos.y);
+				back.exact = origin.pos;
+				back.heading = origin.heading;
+				back.direct = true;
+				back.returning = true;
+				back.loadTimeout = kDirectLoadTimeout;
+				back.godBefore = a_job.godBefore;
+				back.start = a_now;
+				a_job = back;
+				QueueTask(g_epoch, [origin] {
+					QueueMove(origin.world, origin.interior, { origin.pos.x, origin.pos.y, origin.pos.z + Entry::kAboveSavedSpot }, origin.heading);
+				});
+				return;
+			}
+			Print(std::format("jumpto: {}{}; staying where the game put you", a_what, a_job.returning ? " (and couldn't take you back either)" : ""));
+			a_job.phase = Phase::Landing;
+			a_job.placedAt = a_now;
+			a_job.landLimitMs = Entry::kFailedLandLimitMs;  // god mode isn't held longer than this
 		}
 
 		// Once per game frame while a jump is under way (from the player's update; see Install).
@@ -326,19 +595,26 @@ namespace Jump
 					}
 					if (now - job.attachedAt >= kSettle) {
 						SKSE::log::info("jumpto: in {}; moving on to cell {},{}", Name(job.world), job.x, job.y);
-						SKSE::GetTaskInterface()->AddTask([command = job.cow] { RunConsole(command); });
+						QueueTask(g_epoch, [command = job.cow] { RunConsole(command); });
 						job.phase = Phase::Loading;
 						job.attached = false;
 						job.start = now;
 					}
-				} else if (now - job.start >= kLoadTimeout) {
-					Print(std::format("jumpto: couldn't enter {} within 60 seconds; staying where the game put you", Name(job.world)));
-					job.phase = Phase::Landing;
-					job.placedAt = now;
+				} else if (now - job.start >= job.loadTimeout) {
+					TimedOut(job, now, std::format("couldn't enter {} within {} seconds", Name(job.world), std::chrono::duration_cast<std::chrono::seconds>(job.loadTimeout).count()));
 				}
 			} else if (job.phase == Phase::Loading) {
 				auto* cell = player->GetParentCell();
-				if (AtTarget(job, player, cell) && cell->IsAttached() && cell->GetbhkWorld()) {
+				const bool arrived = AtTarget(job, player, cell);
+				// A known spot whose floor's collision isn't loaded yet: the player may fall through. Put them
+				// back (a few times, at most every 400 ms; never a hold every frame).
+				if (job.exact && arrived && Entry::FellBelow(player->GetPosition().z, job.exact->z) && job.corrections < 4 && now - job.lastCorrection >= 400ms) {
+					job.lastCorrection = now;
+					++job.corrections;
+					SKSE::log::info("jumpto: fell below the spot while it loads; put back ({})", job.corrections);
+					player->SetPosition({ job.exact->x, job.exact->y, job.exact->z + Entry::kAboveSavedSpot }, true);
+				}
+				if (arrived && cell->IsAttached() && cell->GetbhkWorld()) {
 					const auto count = Count3D(cell);
 					if (!job.attached || count != job.loaded3D) {
 						if (!job.attached) {
@@ -350,30 +626,36 @@ namespace Jump
 					}
 					const bool settled = now - job.attachedAt >= kSettle && now - job.loaded3DChanged >= kStable;
 					if (settled || now - job.attachedAt >= kSettleMax) {
-						if (job.exact) {
-							// A little above the saved spot, so the floor's collision is never above the feet.
-							player->SetPosition({ job.exact->x, job.exact->y, job.exact->z + 8.0f }, true);
+						if (job.exact && job.nearPoint && !job.interior) {
+							if (!PlaceAtPoint(player, cell, *job.exact)) {
+								Print("jumpto: the cell has no collision loaded; staying where the game put you");
+							}
 							player->SetHeading(job.heading);
-							Print(std::format("jumpto: back at {:.0f}, {:.0f}, {:.0f}", job.exact->x, job.exact->y, job.exact->z));
+						} else if (job.exact) {
+							// A little above the saved spot, so the floor's collision is never above the feet.
+							player->SetPosition({ job.exact->x, job.exact->y, job.exact->z + Entry::kAboveSavedSpot }, true);
+							player->SetHeading(job.heading);
+							Print(std::format("jumpto: {} {:.0f}, {:.0f}, {:.0f}", job.returning ? "back where you started:" : "at", job.exact->x, job.exact->y, job.exact->z));
 						} else if (job.interior) {
 							Print(std::format("jumpto: in {}", Name(job.interior)));
 						} else {
-							PlaceInExterior(player, cell, job.x, job.y);
+							const float minX = static_cast<float>(job.x) * kCellSize;
+							const float minY = static_cast<float>(job.y) * kCellSize;
+							PlaceInExterior(player, cell, minX, minY, { minX + kCellSize / 2, minY + kCellSize / 2, 0 }, std::nullopt);
 						}
 						job.phase = Phase::Landing;
 						job.placedAt = now;
 					}
-				} else if (now - job.start >= kLoadTimeout) {
-					Print("jumpto: the cell didn't load within 60 seconds; staying where the game put you");
-					job.phase = Phase::Landing;
-					job.placedAt = now;
+				} else if (now - job.start >= job.loadTimeout) {
+					TimedOut(job, now, std::format("the cell didn't load within {} seconds", std::chrono::duration_cast<std::chrono::seconds>(job.loadTimeout).count()));
 				}
 			} else {
 				// Swimming counts as landed: in water the player is never on the ground.
 				const auto* state = player->AsActorState();
 				const bool  down = !player->IsInMidair() || (state && state->IsSwimming());
 				job.groundedFrames = down ? job.groundedFrames + 1 : 0;
-				if ((job.groundedFrames >= 5 && now - job.placedAt >= 300ms) || now - job.placedAt >= kLandTimeout) {
+				const auto sincePlaced = std::chrono::duration_cast<std::chrono::milliseconds>(now - job.placedAt).count();
+				if (Entry::LandingDone(job.groundedFrames, sincePlaced, job.landLimitMs)) {
 					Finish(job);
 				}
 			}
@@ -398,11 +680,26 @@ namespace Jump
 		// follows the jump frame by frame.
 		void Start(Job a_job, std::function<void()> a_move)
 		{
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!a_job.origin) {
+				if (g_job && g_job->origin) {
+					a_job.origin = g_job->origin;  // a jump during a jump returns to where the first one started
+				} else if (auto* cell = player->GetParentCell()) {
+					Origin origin;
+					origin.interior = cell->IsInteriorCell() ? cell : nullptr;
+					origin.world = origin.interior ? nullptr : player->GetWorldspace();
+					origin.pos = player->GetPosition();
+					origin.heading = player->GetAngleZ();
+					if (origin.interior || origin.world) {
+						a_job.origin = origin;
+					}
+				}
+			}
 			a_job.godBefore = g_job ? g_job->godBefore : GodMode();  // a jump during a jump keeps the original state
 			a_job.start = Clock::now();
 			g_job = a_job;
 			GodMode() = true;
-			SKSE::GetTaskInterface()->AddTask(std::move(a_move));
+			QueueTask(g_epoch, std::move(a_move));
 		}
 
 		// ---------- locations: where am I, saved jumps ----------
@@ -522,6 +819,9 @@ namespace Jump
 				if (!store.Load(logs->parent_path() / "SKQEBetterCOC" / "jumps.json", error)) {
 					Print(std::format("jumpto: {}", error));
 				}
+				for (const auto& problem : store.Problems()) {
+					Print(std::format("jumpto: skipped saved jump {} (it stays in jumps.json as it is)", problem));
+				}
 			}
 			return &store;
 		}
@@ -546,6 +846,26 @@ namespace Jump
 			}
 		}
 
+		void DeleteJump(std::string_view a_name)
+		{
+			const auto name = Trim(a_name);
+			auto*      store = Saved();
+			if (name.empty()) {
+				Print("jumpto deletejump <name>: needs a name (jumpto listjumps)");
+				return;
+			}
+			const auto stored = store ? store->NameOf(name) : std::nullopt;
+			if (!store || !store->Remove(name)) {
+				Print(std::format("jumpto: no saved jump is called '{}' (jumpto listjumps)", name));
+				return;
+			}
+			std::string error;
+			if (!store->Write(error)) {
+				Print(std::format("jumpto: deleted for this session only: {}", error));
+			}
+			Print(std::format("jumpto: deleted '{}'", stored ? *stored : std::string{ name }));
+		}
+
 		// "WhiterunBanneredMare" for an interior, "5,-3 Tamriel" for an exterior.
 		std::string Summary(const Places::Place& a_place)
 		{
@@ -564,16 +884,19 @@ namespace Jump
 			const auto names = store->Find(a_search);
 			if (names.empty()) {
 				Print(a_search.empty() ? "jumpto: no saved jumps yet (jumpto save <name>)" : std::format("jumpto: no saved jump has '{}' in its name", a_search));
-				return;
+			} else {
+				std::size_t width = 0;
+				for (const auto& n : names) {
+					width = std::max(width, n.size());
+				}
+				Print(std::format("jumpto: {} saved jump{}", names.size(), names.size() == 1 ? "" : "s"));
+				for (const auto& n : names) {
+					const auto place = store->Get(n);
+					Print(std::format("  {:<{}}  {}", n, width, place ? Summary(*place) : ""));
+				}
 			}
-			std::size_t width = 0;
-			for (const auto& n : names) {
-				width = std::max(width, n.size());
-			}
-			Print(std::format("jumpto: {} saved jump{}", names.size(), names.size() == 1 ? "" : "s"));
-			for (const auto& n : names) {
-				const auto place = store->Get(n);
-				Print(std::format("  {:<{}}  {}", n, width, place ? Summary(*place) : ""));
+			if (const auto skipped = store->SkippedCount()) {
+				Print(std::format("  ({} entr{} in jumps.json couldn't be read and {} kept as it is; see the log)", skipped, skipped == 1 ? "y" : "ies", skipped == 1 ? "is" : "are"));
 			}
 		}
 
@@ -590,10 +913,222 @@ namespace Jump
 			Print(std::format("  saved {}", place->saved));
 		}
 
-		// Moves the player to an exterior cell with cow, then lets Tick place them.
+		// ---------- the places a worldspace given alone means ----------
+
+		RE::TESObjectREFR* RefOfLocal(std::uint32_t a_localId)
+		{
+			return RE::TESDataHandler::GetSingleton()->LookupForm<RE::TESObjectREFR>(a_localId, "Skyrim.esm");
+		}
+
+		// A door's teleport data (where it takes you) and the door it links to, if that is in memory.
+		struct DoorLink
+		{
+			const RE::DoorTeleportData*      data{ nullptr };
+			RE::NiPointer<RE::TESObjectREFR> linked;
+		};
+
+		DoorLink LinkOf(RE::TESObjectREFR* a_door)
+		{
+			DoorLink link;
+			const auto* extra = a_door ? a_door->extraList.GetByType<RE::ExtraTeleport>() : nullptr;
+			if (!extra || !extra->teleportData || !extra->teleportData->linkedDoor) {
+				return link;
+			}
+			link.data = extra->teleportData;
+			RE::TESObjectREFR::LookupByHandle(extra->teleportData->linkedDoor.native_handle(), link.linked);
+			return link;
+		}
+
+		// One city gate door as the game has it now (Entry decides what it means).
+		Entry::Gate ReadGate(std::uint32_t a_localId, const RE::TESWorldSpace* a_cityWorld)
+		{
+			Entry::Gate gate;
+			auto*       door = RefOfLocal(a_localId);
+			if (!door) {
+				return gate;
+			}
+			gate.exists = true;
+			gate.deleted = door->IsDeleted();
+			gate.disabled = door->IsDisabled();
+			const auto pos = door->GetPosition();
+			gate.position = { pos.x, pos.y, pos.z };
+			const auto link = LinkOf(door);
+			if (link.data) {
+				gate.hasTeleport = true;
+				gate.inside = Entry::Vec3{ link.data->position.x, link.data->position.y, link.data->position.z };
+				gate.insideHeading = link.data->rotation.z;
+				if (link.linked) {
+					gate.linkResolved = true;
+					gate.linkedInCity = link.linked->GetWorldspace() == a_cityWorld;
+					if (const auto back = LinkOf(link.linked.get()); back.data) {
+						gate.outsideMarker = Entry::Vec3{ back.data->position.x, back.data->position.y, back.data->position.z };
+					}
+				}
+			}
+			SKSE::log::info("jumpto: gate {:06X}: exists, deleted {}, disabled {}, teleport data {}, link {}{}, at {:.0f}, {:.0f}, {:.0f}", a_localId, gate.deleted, gate.disabled,
+				gate.hasTeleport, gate.linkResolved ? "in memory" : "not in memory", gate.linkResolved ? (gate.linkedInCity ? " in the city" : " NOT in the city") : "", pos.x, pos.y, pos.z);
+			return gate;
+		}
+
+		std::vector<Entry::Gate> ReadGates(const Entry::City& a_city, const RE::TESWorldSpace* a_cityWorld)
+		{
+			std::vector<Entry::Gate> gates;
+			for (std::size_t i = 0; i < a_city.gateCount; ++i) {
+				gates.push_back(ReadGate(a_city.gates[i], a_cityWorld));
+			}
+			return gates;
+		}
+
+		const Entry::City* CityOf(const RE::TESWorldSpace* a_world)
+		{
+			return a_world && a_world->GetFormID() <= 0x00FFFFFF ? Entry::CityOfWorld(a_world->GetFormID()) : nullptr;
+		}
+
+		RE::TESWorldSpace* Tamriel()
+		{
+			return RE::TESForm::LookupByID<RE::TESWorldSpace>(kTamriel);
+		}
+
+		// Tamriel alone: in front of Whiterun's gate, facing it (the city-side door's outside arrival marker).
+		Entry::Arrival WhiterunGate()
+		{
+			std::optional<Entry::Vec3> marker;
+			float                      heading = 0;
+			if (auto* door = RefOfLocal(Entry::kWhiterunCityDoor); door && !door->IsDeleted()) {
+				if (const auto link = LinkOf(door); link.data) {
+					marker = Entry::Vec3{ link.data->position.x, link.data->position.y, link.data->position.z };
+					heading = link.data->rotation.z;
+				}
+			}
+			return Entry::TamrielEntrance(marker, heading);
+		}
+
+		// Any other worldspace: a load door elsewhere (another worldspace's persistent cell first, then a
+		// loaded interior) whose linked door stands in this worldspace's persistent cell; its teleport data
+		// is where it puts you in this worldspace. Enabled doors first, then the lowest form ID.
+		std::optional<Entry::Arrival> FindEntrance(RE::TESWorldSpace* a_world)
+		{
+			const auto* persistent = a_world->persistentCell;
+			if (!persistent) {
+				return std::nullopt;
+			}
+			struct Candidate
+			{
+				bool           fromWorld{ false };
+				bool           enabled{ false };
+				RE::FormID     id{ 0 };
+				Entry::Arrival arrival;
+			};
+			std::vector<Candidate> found;
+			const auto consider = [&](RE::TESObjectREFR* a_ref, bool a_fromWorld) {
+				if (!a_ref || a_ref->IsDeleted()) {
+					return;
+				}
+				const auto link = LinkOf(a_ref);
+				if (!link.data || !link.linked || link.linked->GetParentCell() != persistent) {
+					return;
+				}
+				found.push_back({ a_fromWorld, !a_ref->IsDisabled(), a_ref->GetFormID(),
+					{ { link.data->position.x, link.data->position.y, link.data->position.z }, Entry::WrapHeading(link.data->rotation.z), true } });
+			};
+			auto* handler = RE::TESDataHandler::GetSingleton();
+			for (auto* other : handler->GetFormArray<RE::TESWorldSpace>()) {
+				if (other && other != a_world && other->persistentCell) {
+					other->persistentCell->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+						consider(a_ref, true);
+						return RE::BSContainer::ForEachResult::kContinue;
+					});
+				}
+			}
+			// This worldspace's own persistent doors: the doors they link to, where those are in memory.
+			persistent->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+				if (const auto link = LinkOf(a_ref); link.linked && link.linked->GetParentCell() != persistent) {
+					const auto* parent = link.linked->GetParentCell();
+					consider(link.linked.get(), parent && !parent->IsInteriorCell());
+				}
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+			for (auto* cell : handler->interiorCells) {
+				if (cell) {
+					cell->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+						consider(a_ref, false);
+						return RE::BSContainer::ForEachResult::kContinue;
+					});
+				}
+			}
+			if (found.empty()) {
+				return std::nullopt;
+			}
+			std::ranges::sort(found, [](const Candidate& a_lhs, const Candidate& a_rhs) {
+				return std::tuple{ !a_lhs.enabled, !a_lhs.fromWorld, a_lhs.id } < std::tuple{ !a_rhs.enabled, !a_rhs.fromWorld, a_rhs.id };
+			});
+			SKSE::log::info("jumpto: entrance of {}: door {:08X} ({} candidate door{})", Name(a_world), found.front().id, found.size(), found.size() == 1 ? "" : "s");
+			return found.front().arrival;
+		}
+
+		struct Alone
+		{
+			Entry::Arrival arrival;
+			std::string    what;
+		};
+
+		// What a worldspace given without a cell means: Raven Rock for Solstheim, Whiterun's gate for Tamriel, just
+		// inside the gate for a city, else its entrance. Nothing: the caller asks for a cell.
+		std::optional<Alone> AloneSpot(RE::TESWorldSpace* a_world)
+		{
+			const auto* file = a_world->GetFile(0);
+			if (file && Entry::IsSolstheim(file->GetFilename(), a_world->GetFormID() & 0xFFFFFFu)) {
+				Entry::Arrival arrival{ Entry::kRavenRockPosition, Entry::kRavenRockHeading, false };
+				if (auto* marker = RE::TESDataHandler::GetSingleton()->LookupForm<RE::TESObjectREFR>(Entry::kRavenRockMarker, "Dragonborn.esm")) {
+					const auto pos = marker->GetPosition();
+					arrival = { { pos.x, pos.y, pos.z }, Entry::WrapHeading(marker->GetAngleZ()), true };
+				}
+				Print("jumpto: no cell given; going to Raven Rock");
+				return Alone{ arrival, "Raven Rock" };
+			}
+			if (a_world->GetFormID() == kTamriel) {
+				Print("jumpto: no cell given; going in front of Whiterun's gate");
+				return Alone{ WhiterunGate(), "Whiterun's gate" };
+			}
+			if (const auto* city = CityOf(a_world)) {
+				const auto gates = ReadGates(*city, a_world);
+				Print(std::format("jumpto: no cell given; going just inside the gate of {}", city->name));
+				return Alone{ Entry::InsideArrival(gates, *city), std::string{ city->name } };
+			}
+			if (const auto entrance = FindEntrance(a_world)) {
+				Print(std::format("jumpto: no cell given; going to the entrance of {}", ShortName(a_world)));
+				return Alone{ *entrance, "the entrance" };
+			}
+			return std::nullopt;
+		}
+
+		// A city whose Tamriel gate no longer works (Open Cities Skyrim, Exterior Cities) has its place in
+		// Tamriel: the same coordinates. Moves the job there.
+		void ApplyOpenCity(Job& a_job)
+		{
+			const auto* city = CityOf(a_job.world);
+			if (!city) {
+				return;
+			}
+			const auto gates = ReadGates(*city, a_job.world);
+			if (!Entry::IsOpenCity(gates, *city)) {
+				return;
+			}
+			auto* tamriel = Tamriel();
+			if (!tamriel) {
+				return;
+			}
+			Print(Entry::OpenCityMessage(city->name));
+			a_job.world = tamriel;
+			a_job.nearPoint = a_job.exact.has_value();  // the mod may have changed the ground: check the point
+		}
+
+		// ---------- going there ----------
+
 		// A reference that is always in memory in a worldspace (in its persistent cell), a map marker if
 		// there is one. cow alone can't enter a worldspace not entered yet this session (black screen,
 		// then back where you were); moving to such a reference first, as a boat or door does, can.
+		// The old way in, kept for game versions the direct move isn't verified on.
 		RE::TESObjectREFR* Anchor(RE::TESWorldSpace* a_world)
 		{
 			const auto* cell = a_world->persistentCell;
@@ -615,21 +1150,56 @@ namespace Jump
 			return marker ? marker : any;
 		}
 
-		// Moves the player to an exterior cell with cow. Into another worldspace, it first moves them
-		// to that worldspace's anchor reference (Phase::Entering), and runs cow once they're there.
+		// Moves the player to an exterior cell. With the direct move (AE 1.6.1130 and later): one complete
+		// destination handed to the game, from an interior, another worldspace, or to a known spot. Otherwise
+		// cow, which into another worldspace first moves them to that worldspace's anchor reference
+		// (Phase::Entering) and runs cow once they're there.
 		void GoExterior(Job a_job)
 		{
-			const auto* edid = a_job.world ? a_job.world->GetFormEditorID() : nullptr;
-			if (!edid || !*edid) {
-				Print(a_job.world ? std::format("jumpto: worldspace {:08X} has no editor ID, which the game needs to move you there", a_job.world->GetFormID()) :
-				                    "jumpto: the worldspace isn't loaded");
+			if (!a_job.world) {
+				Print("jumpto: the worldspace isn't loaded");
 				return;
 			}
-			a_job.cow = std::format("cow {} {} {}", edid, a_job.x, a_job.y);
+			ApplyOpenCity(a_job);
+			if (a_job.exact) {
+				a_job.x = Entry::GridOf(a_job.exact->x);
+				a_job.y = Entry::GridOf(a_job.exact->y);
+			}
+			const auto world = ShortName(a_job.world);
+			if (const auto exists = CellExists(a_job.world, a_job.x, a_job.y); exists && !*exists) {
+				Print(Entry::NoCellMessage(world, a_job.x, a_job.y));
+				return;
+			}
 			Print(std::format("jumpto: going to {} cell {},{}", Name(a_job.world), a_job.x, a_job.y));
 
 			auto*       player = RE::PlayerCharacter::GetSingleton();
 			const bool  elsewhere = player->GetParentCell()->IsInteriorCell() || player->GetWorldspace() != a_job.world;
+			const auto* edid = a_job.world->GetFormEditorID();
+			const bool  hasEditorId = edid && *edid;
+
+			if (Direct().ok && (elsewhere || a_job.exact || !hasEditorId)) {
+				a_job.direct = true;
+				a_job.loadTimeout = kDirectLoadTimeout;
+				RE::NiPoint3 pos;
+				if (a_job.exact) {
+					pos = { a_job.exact->x, a_job.exact->y, a_job.exact->z + Entry::kAboveSavedSpot };
+				} else {
+					pos = { (static_cast<float>(a_job.x) + 0.5f) * kCellSize, (static_cast<float>(a_job.y) + 0.5f) * kCellSize,
+						Entry::QueueHeight(DefaultLandHeight(a_job.world)) };
+					a_job.heading = player->GetAngleZ();
+				}
+				const auto heading = a_job.exact ? a_job.heading : player->GetAngleZ();
+				auto*      target = a_job.world;
+				SKSE::log::info("jumpto: direct move to {} at {:.0f}, {:.0f}, {:.0f}", Name(target), pos.x, pos.y, pos.z);
+				Start(a_job, [target, pos, heading] { QueueMove(target, nullptr, pos, heading); });
+				return;
+			}
+
+			if (!hasEditorId) {
+				Print(std::format("jumpto: worldspace {:08X} has no editor ID, which the game needs to move you there", a_job.world->GetFormID()));
+				return;
+			}
+			a_job.cow = std::format("cow {} {} {}", edid, a_job.x, a_job.y);
 			auto* const anchor = elsewhere ? Anchor(a_job.world) : nullptr;
 			if (anchor) {
 				SKSE::log::info("jumpto: entering {} at {:08X} first", Name(a_job.world), anchor->GetFormID());
@@ -681,14 +1251,33 @@ namespace Jump
 			GoExterior(job);
 		}
 
+		// A worldspace given without a cell.
+		void WorldAlone(RE::TESWorldSpace* a_world, std::string_view a_typed)
+		{
+			const auto spot = AloneSpot(a_world);
+			if (!spot) {
+				const auto label = a_world->GetFormEditorID() && *a_world->GetFormEditorID() ? ShortName(a_world) : std::string{ a_typed };
+				Print(Entry::WhichCellMessage(label));
+				return;
+			}
+			Job job;
+			job.world = a_world;
+			job.exact = RE::NiPoint3{ spot->arrival.pos.x, spot->arrival.pos.y, spot->arrival.pos.z };
+			job.heading = spot->arrival.heading;
+			GoExterior(job);
+		}
+
 		void Usage()
 		{
 			Print("jumpto X,Y[:worldspace]      exterior cell X,Y of your worldspace (Tamriel from an interior), or of the one given");
 			Print("jumpto <cell>[:worldspace]   a cell by form ID or editor ID, interior or exterior");
-			Print("  worldspace: form ID or editor ID, e.g. jumpto 5,-3:DLC2SolstheimWorld");
+			Print("  worldspace: form ID or editor ID, e.g. jumpto 12,5:DLC2SolstheimWorld");
+			Print("jumpto <worldspace>          a worldspace alone: Solstheim = Raven Rock, Tamriel = Whiterun's gate, a city = inside its gate,");
+			Print("                             any other = its entrance (jumpto :DLC2SolstheimWorld works too)");
 			Print("jumpto whereami              your position, cell and worldspace, and the jumpto line back here");
 			Print("jumpto save <name>           remember where you are     jumpto back <name>   go there again");
 			Print("jumpto listjumps [text]      saved jumps (with text in their name)   jumpto showjump <name>   where one is");
+			Print("jumpto deletejump <name>     forget a saved jump (also removejump)");
 			Print("  Lands a few units above the open spot nearest the cell's center, in god mode until you touch the ground.");
 		}
 	}
@@ -729,8 +1318,13 @@ namespace Jump
 			ShowJump(rest);
 			return;
 		}
+		if (EqualsNoCase(word, "deletejump") || EqualsNoCase(word, "removejump")) {
+			DeleteJump(rest);
+			return;
+		}
 
-		const auto [where, worldText, hasColon] = Parse::Split(text);
+		const auto target = Parse::Split(text);
+		const auto [where, worldText, hasColon] = target;
 		RE::TESWorldSpace* world = nullptr;
 		if (!worldText.empty()) {
 			world = FindWorld(worldText);
@@ -742,16 +1336,27 @@ namespace Jump
 			Print("jumpto: nothing after ':' (a worldspace form ID or editor ID)");
 			return;
 		}
+		if (Parse::IsWorldOnly(target)) {
+			WorldAlone(world, worldText);
+			return;
+		}
 
 		Job job;
 		if (const auto coords = Parse::Coordinates(where)) {
 			// No worldspace given: the one you're in, or Tamriel from an interior.
 			auto* current = player->GetParentCell()->IsInteriorCell() ? nullptr : player->GetWorldspace();
-			job.world = world ? world : current ? current : RE::TESForm::LookupByID<RE::TESWorldSpace>(kTamriel);
+			job.world = world ? world : current ? current : Tamriel();
 			std::tie(job.x, job.y) = *coords;
 		} else {
 			auto* cell = where.empty() ? nullptr : FindCell(where);
 			if (!cell) {
+				// A worldspace named alone (a cell with the same editor ID would have won above).
+				if (!hasColon) {
+					if (auto* alone = where.empty() ? nullptr : FindWorld(where)) {
+						WorldAlone(alone, where);
+						return;
+					}
+				}
 				Print(std::format("jumpto: '{}' isn't X,Y, and no cell has that form ID or editor ID{}", where,
 					Parse::FormId(where) ? " (an exterior cell's form only exists while it's loaded: use its X,Y)" : ""));
 				return;
@@ -780,6 +1385,17 @@ namespace Jump
 		}
 
 		GoExterior(job);
+	}
+
+	// A save is about to load, or a new game starts: a jump under way ends, with god mode as it was.
+	void OnGameChange()
+	{
+		++g_epoch;
+		if (g_job) {
+			GodMode() = g_job->godBefore;
+			SKSE::log::info("jumpto: a game was loaded or started during a jump; the jump is dropped and god mode is back to {}", g_job->godBefore ? "on" : "off");
+			g_job.reset();
+		}
 	}
 
 	void Install()

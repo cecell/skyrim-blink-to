@@ -11,6 +11,7 @@ coordinates, form ID or editor ID, from anywhere, and land on open ground instea
 jumpto 5,-3                          exterior cell 5,-3 of the worldspace you're in (Tamriel from an interior)
 jumpto 5,-3:0x3C                     cell 5,-3 of Tamriel, naming it by form ID
 jumpto 12,5:DLC2SolstheimWorld       a cell of another worldspace, by editor ID
+jumpto DLC2SolstheimWorld            a worldspace alone: Raven Rock (Tamriel: Whiterun's gate, a city: inside its gate)
 jumpto WhiterunBanneredMare          a cell by editor ID (here an interior)
 jumpto 0x000133C6                    a cell by form ID (here Riverwood's Sleeping Giant Inn)
 jumpto whereami                      where you are, and the jumpto line that brings you back
@@ -18,6 +19,7 @@ jumpto save <name>                   remember where you are, under a name
 jumpto back <name>                   go back to that exact spot, facing the same way
 jumpto listjumps [text]              your saved jumps (those with text in their name)
 jumpto showjump <name>               where a saved jump is
+jumpto deletejump <name>             forget a saved jump (also removejump)
 jumpto help                          the syntax in the console
 ```
 
@@ -45,6 +47,16 @@ jumpto <cell form ID or editor ID>[:worldspace]
   Tamriel when you're in an interior. A cell given by form ID or editor ID is always taken in its own
   worldspace.
 - It works from anywhere, interiors included.
+- A worldspace without a cell (`jumpto DLC2SolstheimWorld`, `jumpto :Tamriel`, `jumpto WhiterunWorld`) takes
+  you to its natural place:
+  - Solstheim: Raven Rock (the position and heading of the Raven Rock fast travel marker, as the game has it).
+  - Tamriel: in front of Whiterun's gate, facing it.
+  - Whiterun, Solitude, Windhelm, Riften, Markarth (`WhiterunWorld` and so on): just inside the city's gate.
+  - Any other worldspace, mods included: its entrance, found from a load door that leads into it. If none
+    is found you get `jumpto: which cell of <world>? Add X,Y, like jumpto 5,-11:<world>`.
+  A cell with the same editor ID as your text wins over a worldspace.
+- Before an exterior jump the mod asks the game whether the worldspace has a cell at those coordinates. If it
+  has none: `jumpto: <worldspace> has no cell <x>,<y>`, and nothing happens.
 
 ## Saved jumps
 
@@ -52,11 +64,52 @@ jumpto <cell form ID or editor ID>[:worldspace]
 any case, no `:`); saving the same name again replaces it. `jumpto back <name>` takes you to that exact spot,
 not to an open spot near the cell's center. `jumpto showjump <name>` prints the same details as `whereami`,
 and `jumpto listjumps` lists them all, or only those whose name contains the text you give.
+`jumpto deletejump <name>` (or `removejump`) removes one and writes the file.
 
 They're saved in `Documents\My Games\Skyrim Special Edition\SKQEBetterCOC\jumps.json`, shared by all your
 characters. Cells and worldspaces are stored by plugin name and the form's ID within that plugin, so a saved
 jump still works after you change your load order. If its plugin is gone, the jump says so instead of taking
 you somewhere else.
+
+One damaged entry doesn't spoil the file. The good entries load, a bad one is skipped with a message that
+names it and says why, and its raw JSON is kept and written back unchanged the next time the file is saved,
+so nothing is lost. Saving or deleting a jump with that name replaces or removes it. Only a file that isn't
+JSON at all (or has no `jumps` object) is left alone completely: jumps you save then last until you quit the
+game, and the message says so. Editing the file by hand is now only needed in that case.
+
+## How you get there
+
+- **Interior:** the game's own `coc` move.
+- **Exterior, from an interior or another worldspace (or to a known spot such as `back`, Raven Rock or a gate):**
+  the mod hands the game one complete destination (worldspace, position, heading) through the function the
+  game's load doors and fast travel use. The game does one normal loading screen, including into a worldspace
+  you haven't entered yet this session. No marker is visited first and `cow` isn't needed. This needs game
+  1.6.1130 or later and is only used if the game's code is what the mod expects; otherwise (and on Special
+  Edition) the older way is used: move to a marker in the target worldspace, wait, then `cow`.
+- **Exterior, inside the worldspace you are in:** the game's `cow`.
+- **Height:** the terrain's height isn't known before the load, so the move asks for the worldspace's default
+  land height (at or below any ground). The game raises a player queued below loaded terrain to the terrain
+  plus 32 units, so you end up on the ground or the sea floor; the mod then moves you to the open spot.
+  A known spot (`back`, a marker) is asked for 8 units higher, and if you fall below it while it loads you are
+  put back (at most 4 times).
+- **If the cell doesn't load within 30 seconds** (60 on the older way) the mod says so and takes you back to
+  where you started, with the same kind of move, once. If that fails too you stay where the game put you.
+- **Open sea:** every grid square of Solstheim from -64 to 127 has a cell, sea included, so a jump like
+  `5,-3:DLC2SolstheimWorld` loads and puts you on the water (the cell's water height, else the worldspace's
+  default). If you were placed on water in a cell with no objects at all the console adds
+  `jumpto: this looks like open sea`.
+
+## Open cities mods
+
+Open Cities Skyrim and SR Exterior Cities put a city into Tamriel and leave its city worldspace as an empty
+leftover. The mod decides per city from the live state of the city's gate door in Tamriel, not from plugin
+names: a gate works only if it exists, isn't deleted or disabled, has teleport data whose linked door stands in
+the city worldspace, and is within 1000 units of the outside arrival marker. If no gate of the city works, the
+city is open, and every way of naming its worldspace (alone, `X,Y:WhiterunWorld`, a cell in it, `back` to a
+spot saved there) goes to the same position in Tamriel (`jumpto: <city> is an open city in this game; going
+to its place in Tamriel`). The spot is checked after the cell has loaded: if it is buried or blocked, you are
+put on the nearest open spot to that point. A jump saved in Tamriel with such a mod, used after removing the
+mod, lands in the hollow distant city; that isn't fixed. **Neither mod has been tested in game.**
 
 ## Where you land
 
@@ -66,7 +119,9 @@ you somewhere else.
   water. If the cell has no open spot, you land on the highest point nearest its center.
 - **Interiors:** where the game's own `coc` would put you.
 - **God mode** is on from the jump until you touch the ground, then goes back to what it was. If you already
-  had `tgm` on, it stays on.
+  had `tgm` on, it stays on. After a failed jump it ends as soon as you are safely on the ground or swimming,
+  and within 3 seconds in any case. Loading a save or starting a new game during a jump drops the jump and
+  puts god mode back, so it never carries into another save.
 
 The console shows where you landed and how far from the cell's center. The same lines go to
 `Documents\My Games\Skyrim Special Edition\SKSE\SKQEBetterCOC.log`.
@@ -76,8 +131,13 @@ The console shows where you landed and how far from the cell's center. The same 
 - [SKSE64](https://skse.silverlock.org/)
 - [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
 
-Developed and tested on Skyrim 1.6.1170. On 1.7.104 it loads and its hooks install, but the jumps
-haven't been tested there. The DLL also targets other SE and AE versions, untested. VR isn't supported.
+Version 0.1 was developed and tested on Skyrim 1.6.1170; on 1.7.104 it loads and its hooks install.
+**Version 0.2's new entry method (one complete destination handed to the game) has not been tried in game in this
+mod, on any version.** It was checked in the game's code on 1.6.1170 and 1.7.104 (the same Address Library IDs
+and code on both), and another mod uses the same method for doors. Raven Rock, the Whiterun gate, city gates,
+entrances, the open cities handling, the way back after a timeout and the open sea landing are untested in game
+too. The DLL also targets other SE and AE versions, untested; where the direct method isn't available the
+older way is used. VR isn't supported.
 
 ## Limits
 
@@ -85,8 +145,9 @@ haven't been tested there. The DLL also targets other SE and AE versions, untest
   be found by form ID. Use its `X,Y` (or its editor ID) instead.
 - Searching for an open spot in a cell crowded with rocks or buildings can cause a short hitch.
 - A worldspace's grid goes far beyond its land: Solstheim's covers 192 by 192 cells of sea around a small
-  island. Jumping to open sea far from land gives a black screen, and the game may move you back to where
-  you came from.
+  island. Those sea cells exist and load; a grid square with no cell at all is refused before the jump.
+  (Version 0.1 gave a black screen there.)
+- The way back after a failed jump is only used with the direct method.
 
 ## Installing
 
@@ -107,7 +168,7 @@ ctest --test-dir build
 ```
 
 CommonLibSSE-NG is downloaded at the commit pinned in `CMakeLists.txt`. Set `COMMONLIB_DIR` to use a local
-checkout instead. `jumpto_tests` checks the argument parsing without the game.
+checkout instead. `jumpto_tests` checks the argument parsing, saved jumps, gate decisions and the other game-free logic without the game.
 
 ## License
 

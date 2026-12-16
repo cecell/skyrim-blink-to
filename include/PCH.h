@@ -11,6 +11,11 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <functional>
+#include <span>
+#include <tuple>
+#include <cmath>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>

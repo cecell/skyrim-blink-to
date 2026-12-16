@@ -9,6 +9,12 @@
 #include <filesystem>
 #include <format>
 #include <optional>
+#include <array>
+#include <span>
+#include <tuple>
+#include <cmath>
+#include <cstring>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>

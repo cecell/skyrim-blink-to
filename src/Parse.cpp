@@ -63,4 +63,9 @@ namespace Parse
 		}
 		return { Trim(text.substr(0, colon)), Trim(text.substr(colon + 1)), true };
 	}
+
+	bool IsWorldOnly(const Target& a_target)
+	{
+		return a_target.where.empty() && !a_target.world.empty();
+	}
 }

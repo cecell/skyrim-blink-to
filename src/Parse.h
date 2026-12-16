@@ -21,4 +21,7 @@ namespace Parse
 		bool             hasColon{ false };
 	};
 	Target Split(std::string_view a_args);
+
+	// ":world" or "world:" style input where only a worldspace is named: nothing before the colon.
+	bool IsWorldOnly(const Target& a_target);
 }

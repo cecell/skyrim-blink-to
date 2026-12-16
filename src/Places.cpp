@@ -71,6 +71,7 @@ namespace Places
 	{
 		_file = a_file;
 		_places.clear();
+		_skipped.clear();
 		_readable = true;
 		std::error_code ec;
 		if (!std::filesystem::exists(a_file, ec)) {
@@ -79,14 +80,23 @@ namespace Places
 		try {
 			std::ifstream in(a_file, std::ios::binary);
 			const auto    json = nlohmann::json::parse(in);
-			for (const auto& [name, place] : json.at("jumps").items()) {
-				_places.emplace_back(name, PlaceFromJson(place));
+			const auto&   jumps = json.at("jumps");
+			if (!jumps.is_object()) {
+				throw std::runtime_error("\"jumps\" isn't an object");
+			}
+			for (const auto& [name, entry] : jumps.items()) {
+				try {
+					_places.emplace_back(name, PlaceFromJson(entry));
+				} catch (const std::exception& e) {
+					_skipped.push_back({ name, entry, e.what() });
+				}
 			}
 			return true;
 		} catch (const std::exception& e) {
 			_places.clear();
+			_skipped.clear();
 			_readable = false;
-			a_error = std::format("{} couldn't be read ({}); fix or remove it, saved jumps are off until then", a_file.string(), e.what());
+			a_error = std::format("{} couldn't be read ({}). It is left as it is. Jumps you save now last until you quit the game; fix or remove the file and restart to keep them", a_file.string(), e.what());
 			return false;
 		}
 	}
@@ -98,6 +108,9 @@ namespace Places
 			return false;
 		}
 		nlohmann::json jumps = nlohmann::json::object();
+		for (const auto& skipped : _skipped) {
+			jumps[skipped.name] = skipped.raw;  // a malformed entry, written back as it was read
+		}
 		for (const auto& [name, place] : _places) {
 			jumps[name] = ToJson(place);
 		}
@@ -113,9 +126,24 @@ namespace Places
 		return true;
 	}
 
+	bool Store::DropSkipped(const std::string& a_lowerName)
+	{
+		return std::erase_if(_skipped, [&](const Skipped& a_entry) { return Lower(a_entry.name) == a_lowerName; }) > 0;
+	}
+
+	std::vector<std::string> Store::Problems() const
+	{
+		std::vector<std::string> lines;
+		for (const auto& skipped : _skipped) {
+			lines.push_back(std::format("'{}': {}", skipped.name, skipped.why));
+		}
+		return lines;
+	}
+
 	bool Store::Set(std::string_view a_name, const Place& a_place)
 	{
 		const auto wanted = Lower(a_name);
+		DropSkipped(wanted);  // saving under a damaged entry's name replaces it
 		for (auto& [name, place] : _places) {
 			if (Lower(name) == wanted) {
 				name = a_name;
@@ -152,7 +180,8 @@ namespace Places
 	bool Store::Remove(std::string_view a_name)
 	{
 		const auto wanted = Lower(a_name);
-		return std::erase_if(_places, [&](const auto& a_entry) { return Lower(a_entry.first) == wanted; }) > 0;
+		const bool dropped = DropSkipped(wanted);
+		return std::erase_if(_places, [&](const auto& a_entry) { return Lower(a_entry.first) == wanted; }) > 0 || dropped;
 	}
 
 	std::vector<std::string> Store::Find(std::string_view a_search) const

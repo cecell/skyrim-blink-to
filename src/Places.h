@@ -3,6 +3,8 @@
 // Saved jumps (jumpto save / back / listjumps / showjump), kept in a JSON file. Forms are stored by
 // plugin name + local ID (and editor ID), so a saved jump survives load order changes. Nothing here
 // touches the game, so the unit tests can run it.
+#include <nlohmann/json.hpp>
+
 namespace Places
 {
 	// A form, independent of load order.
@@ -30,8 +32,11 @@ namespace Places
 	class Store
 	{
 	public:
-		// Reads a_file (a missing file is an empty store). False with a_error if it can't be read;
-		// the store is then empty, and the file isn't overwritten by Write until Load succeeds.
+		// Reads a_file (a missing file is an empty store). False with a_error if the file isn't
+		// usable JSON of the expected shape; the store is then empty and Write never overwrites the
+		// file (jumps saved meanwhile last for this session only). One malformed entry doesn't make
+		// the file unreadable: the good entries load, the bad one is skipped (see Problems) and its
+		// raw JSON is kept and written back by Write unchanged.
 		bool Load(const std::filesystem::path& a_file, std::string& a_error);
 		bool Write(std::string& a_error) const;
 
@@ -40,15 +45,29 @@ namespace Places
 		bool                      Set(std::string_view a_name, const Place& a_place);
 		std::optional<Place>      Get(std::string_view a_name) const;
 		std::optional<std::string> NameOf(std::string_view a_name) const;  // the stored spelling
+		// Removes a saved jump, or a skipped malformed entry of that name. False if there is none.
 		bool                      Remove(std::string_view a_name);
+
+		// One line per skipped entry: "'name': why". Filled by Load.
+		std::vector<std::string>        Problems() const;
+		std::size_t                     SkippedCount() const { return _skipped.size(); }
+		bool                            Readable() const { return _readable; }
 
 		// Saved names containing a_search (ignoring case; "" = all), sorted ignoring case.
 		std::vector<std::string> Find(std::string_view a_search) const;
 
 	private:
+		bool                                          DropSkipped(const std::string& a_lowerName);
 		std::filesystem::path                         _file;
 		bool                                          _readable{ true };
 		std::vector<std::pair<std::string, Place>>    _places;
+		struct Skipped
+		{
+			std::string    name;
+			nlohmann::json raw;  // as read
+			std::string    why;
+		};
+		std::vector<Skipped>                          _skipped;  // malformed entries, kept as read
 	};
 
 	// A jump name: the rest of the line, trimmed; 1 to 64 printable characters, no ':'.
