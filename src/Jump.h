@@ -24,4 +24,7 @@ namespace Jump
 	// A save is about to load or a new game starts: ends a jump under way and puts god mode back to
 	// what it was, so it can never leak into another save.
 	void OnGameChange();
+
+	// At kDataLoaded: starts reading the placed actors of the load order in the background (for jumpto npc).
+	void OnDataLoaded();
 }

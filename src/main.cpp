@@ -7,6 +7,8 @@ namespace
 	{
 		if (a_msg->type == SKSE::MessagingInterface::kPostPostLoad) {
 			ConsoleHook::Install();  // after Console Command Extender (kPostLoad), so this runs first
+		} else if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
+			Jump::OnDataLoaded();
 		} else if (a_msg->type == SKSE::MessagingInterface::kPreLoadGame || a_msg->type == SKSE::MessagingInterface::kNewGame) {
 			Jump::OnGameChange();  // a jump under way must not outlive the game it started in (god mode would leak)
 		}

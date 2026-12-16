@@ -53,6 +53,7 @@ namespace Names
 		kDefault,      // a built-in place
 		kCell,         // a cell by form ID or editor ID
 		kMarker,       // a map marker by its displayed name
+		kPerson,       // a person by name
 		kWorld,        // a worldspace alone
 		kNothing,
 	};
@@ -61,6 +62,11 @@ namespace Names
 	// X,Y; override of a default place; default place; cell; map marker; worldspace.
 	Target Decide(bool a_coordinates, const std::function<bool()>& a_override, const std::function<bool()>& a_defaultPlace,
 		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_world);
+
+	// The same with a person by name between the map markers and the worldspace.
+	Target Decide(bool a_coordinates, const std::function<bool()>& a_override, const std::function<bool()>& a_defaultPlace,
+		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_person,
+		const std::function<bool()>& a_world);
 
 	// ---------- jumpto reset all ----------
 

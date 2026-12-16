@@ -13,6 +13,7 @@ jumpto 5,-3:0x3C                     cell 5,-3 of Tamriel, naming it by form ID
 jumpto 12,5:DLC2SolstheimWorld       a cell of another worldspace, by editor ID
 jumpto whiterun                       a place by its name (also winterhold, raven rock, ... or any map marker's name)
 jumpto places [text]                 the built-in places, and map markers matching text
+jumpto lydia                         a person by name (also: jumpto npc teldryn sero, jumpto npc cicero --2--, jumpto npcs guard)
 jumpto reset <place> | reset all     your own spot for a place gone, the default is back
 jumpto DLC2SolstheimWorld            a worldspace alone: Raven Rock (Tamriel: Whiterun's gate, a city: inside its gate)
 jumpto WhiterunBanneredMare          a cell by editor ID (here an interior)
@@ -90,6 +91,35 @@ case, spaces, hyphens and apostrophes.
   most 40). `jumpto listjumps` marks overrides too.
 
 **Places are new in 0.3 and have not been tried in game.**
+
+## People by name
+
+`jumpto lydia`, `jumpto teldryn sero`, `jumpto npc ulfric`: you arrive about 120 units in front of them, facing
+them, on the floor with a clear line and room for your body (other directions, then 200 units, if blocked). The
+person is never moved, enabled or changed.
+
+- **Names** are the ones the game shows (so translations work), matched ignoring case, spaces, hyphens and
+  apostrophes: the whole name first, else the typed words as whole words of the name, else as the beginnings of
+  words. The first level with a match is used. An eight-digit form ID (the reference or the NPC) works too.
+- **Where they are:** every actor in memory (current cell and position, which wins) merged with the placed
+  actors (ACHR) of the load order that aren't in memory (a temporary actor's form doesn't exist until its cell
+  loads, which covers Teldryn Sero, Argis the Bulwark and hundreds more). The plugins are read once, on a worker
+  thread started when the game's data has loaded, with [skqe](https://github.com/cecell/skyrim-query-engine),
+  linked into the DLL: the winning override of each placement only, a deleted one is gone. The base game takes
+  under a second, a big load order a few seconds. Leveled placements only appear while loaded.
+- **Several matches:** one enabled, living, unique actor (Cicero, Ulfric: the active one) is taken directly.
+  Otherwise a numbered list of up to 20, nearest first, with place, distance, `(dead)` and `(disabled)`;
+  `jumpto npc <name> --N--` picks one, `nearest` takes the nearest.
+- **Arriving:** in the same loaded cell you are moved beside them without loading; elsewhere the cell loads, the
+  actor is looked up by form ID and their real position is used; if they aren't there you stay at the placed spot
+  (`isn't here now; this is where they're placed`). A dead person: you go to the body. A disabled one or one in a
+  holding cell: no jump, unless you add `force`.
+- **`jumpto npcs [text]`** lists unique people (or everyone matching the text), 20 per page, `next` / `prev`.
+- **Order for `jumpto <text>`:** X,Y; your own spot for a place; a built-in place; a cell; a map marker; a
+  person; a worldspace alone.
+
+**People are new in 0.4 and have not been tried in game.** The reading of the plugins was checked against a
+database of the five base plugins: all 12,850 placed actors, with positions, flags and cells, agree.
 
 ## Saved jumps
 
@@ -200,7 +230,7 @@ cmake --build build
 ctest --test-dir build
 ```
 
-CommonLibSSE-NG is downloaded at the commit pinned in `CMakeLists.txt`. Set `COMMONLIB_DIR` to use a local
+CommonLibSSE-NG and skqe (with the libraries skqe uses) are downloaded at the commits pinned in `CMakeLists.txt`. Set `COMMONLIB_DIR` to use a local
 checkout instead. `jumpto_tests` checks the argument parsing, saved jumps, gate decisions and the other game-free logic without the game.
 
 ## License

@@ -107,6 +107,13 @@ namespace Names
 	Target Decide(bool a_coordinates, const std::function<bool()>& a_override, const std::function<bool()>& a_defaultPlace,
 		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_world)
 	{
+		return Decide(a_coordinates, a_override, a_defaultPlace, a_cell, a_marker, [] { return false; }, a_world);
+	}
+
+	Target Decide(bool a_coordinates, const std::function<bool()>& a_override, const std::function<bool()>& a_defaultPlace,
+		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_person,
+		const std::function<bool()>& a_world)
+	{
 		if (a_coordinates) {
 			return Target::kCoordinates;
 		}
@@ -121,6 +128,9 @@ namespace Names
 		}
 		if (a_marker()) {
 			return Target::kMarker;
+		}
+		if (a_person()) {
+			return Target::kPerson;
 		}
 		return a_world() ? Target::kWorld : Target::kNothing;
 	}

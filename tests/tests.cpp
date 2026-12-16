@@ -2,6 +2,8 @@
 
 #include "Entry.h"
 #include "Names.h"
+#include "Npc.h"
+#include "PlacedActors.h"
 #include "Parse.h"
 #include "Places.h"
 
@@ -22,6 +24,129 @@ namespace
 			++g_failures;
 			std::cerr << "FAIL: " << a_what << '\n';
 		}
+	}
+
+	// A tiny plugin built in memory (the bytes of a TES4 header, groups and records), to check the placed-actor reader.
+	using Bytes = std::vector<std::uint8_t>;
+
+	void Put32(Bytes& a_out, std::uint32_t a_value)
+	{
+		for (int i = 0; i < 4; ++i) {
+			a_out.push_back(static_cast<std::uint8_t>(a_value >> (8 * i)));
+		}
+	}
+
+	void Put16(Bytes& a_out, std::uint16_t a_value)
+	{
+		a_out.push_back(static_cast<std::uint8_t>(a_value));
+		a_out.push_back(static_cast<std::uint8_t>(a_value >> 8));
+	}
+
+	void PutText(Bytes& a_out, std::string_view a_text)
+	{
+		a_out.insert(a_out.end(), a_text.begin(), a_text.end());
+	}
+
+	Bytes Sub(std::string_view a_sig, const Bytes& a_data)
+	{
+		Bytes out;
+		PutText(out, a_sig);
+		Put16(out, static_cast<std::uint16_t>(a_data.size()));
+		out.insert(out.end(), a_data.begin(), a_data.end());
+		return out;
+	}
+
+	Bytes Rec(std::string_view a_type, std::uint32_t a_flags, std::uint32_t a_id, const Bytes& a_subs)
+	{
+		Bytes out;
+		PutText(out, a_type);
+		Put32(out, static_cast<std::uint32_t>(a_subs.size()));
+		Put32(out, a_flags);
+		Put32(out, a_id);
+		Put32(out, 0);
+		Put16(out, 44);
+		Put16(out, 0);
+		out.insert(out.end(), a_subs.begin(), a_subs.end());
+		return out;
+	}
+
+	Bytes Grup(std::uint32_t a_label, std::uint32_t a_type, const Bytes& a_content)
+	{
+		Bytes out;
+		PutText(out, "GRUP");
+		Put32(out, static_cast<std::uint32_t>(24 + a_content.size()));
+		Put32(out, a_label);
+		Put32(out, a_type);
+		Put32(out, 0);
+		Put32(out, 0);
+		out.insert(out.end(), a_content.begin(), a_content.end());
+		return out;
+	}
+
+	std::uint32_t Label(std::string_view a_text)
+	{
+		return static_cast<std::uint32_t>(static_cast<std::uint8_t>(a_text[0])) | (static_cast<std::uint32_t>(static_cast<std::uint8_t>(a_text[1])) << 8) |
+		       (static_cast<std::uint32_t>(static_cast<std::uint8_t>(a_text[2])) << 16) | (static_cast<std::uint32_t>(static_cast<std::uint8_t>(a_text[3])) << 24);
+	}
+
+	Bytes Cat(std::initializer_list<Bytes> a_parts)
+	{
+		Bytes out;
+		for (const auto& part : a_parts) {
+			out.insert(out.end(), part.begin(), part.end());
+		}
+		return out;
+	}
+
+	Bytes Header(const std::vector<std::string>& a_masters)
+	{
+		Bytes hedr;
+		Put32(hedr, 0x3F800000);  // 1.0
+		Put32(hedr, 0);
+		Put32(hedr, 0x800);
+		Bytes subs = Sub("HEDR", hedr);
+		for (const auto& master : a_masters) {
+			Bytes name(master.begin(), master.end());
+			name.push_back(0);
+			subs = Cat({ subs, Sub("MAST", name), Sub("DATA", Bytes(8, 0)) });
+		}
+		return Rec("TES4", 1, 0, subs);
+	}
+
+	// An ACHR: base NAME, position DATA.
+	Bytes Achr(std::uint32_t a_flags, std::uint32_t a_id, std::uint32_t a_base, float a_x, float a_y, float a_z)
+	{
+		Bytes name;
+		Put32(name, a_base);
+		Bytes data;
+		for (const float value : { a_x, a_y, a_z, 0.0f, 0.0f, 0.0f }) {
+			std::uint32_t bits;
+			std::memcpy(&bits, &value, 4);
+			Put32(data, bits);
+		}
+		return Rec("ACHR", a_flags, a_id, Cat({ Sub("NAME", name), Sub("DATA", data) }));
+	}
+
+	// An interior cell with its placed actors (persistent ones in a type 8 group, temporary in type 9).
+	Bytes InteriorCell(std::uint32_t a_cell, const Bytes& a_persistent, const Bytes& a_temporary)
+	{
+		Bytes children;
+		if (!a_persistent.empty()) {
+			children = Cat({ children, Grup(a_cell, 8, a_persistent) });
+		}
+		if (!a_temporary.empty()) {
+			children = Cat({ children, Grup(a_cell, 9, a_temporary) });
+		}
+		const auto cell = Cat({ Rec("CELL", 0, a_cell, Sub("DATA", Bytes(2, 1))), Grup(a_cell, 6, children) });
+		return Grup(Label("CELL"), 0, Grup(3, 2, Grup(0, 3, cell)));
+	}
+
+	// A worldspace with one exterior cell at a grid and its placed actors.
+	Bytes ExteriorCell(std::uint32_t a_world, std::uint32_t a_cell, const Bytes& a_temporary)
+	{
+		const auto cell = Cat({ Rec("CELL", 0, a_cell, Sub("DATA", Bytes(2, 0))), Grup(a_cell, 6, Grup(a_cell, 9, a_temporary)) });
+		const auto world = Cat({ Rec("WRLD", 0, a_world, Bytes{}), Grup(a_world, 1, Grup(0, 4, Grup(0, 5, cell))) });
+		return Grup(Label("WRLD"), 0, world);
 	}
 }
 
@@ -458,6 +583,151 @@ int main()
 				  Names::AlreadyDefaultMessage("whiterun") == "jumpto: 'whiterun' already uses the default", "using, reset and already-default messages");
 		Check(Names::NotAPlaceMessage("my house").find("deletejump") != std::string::npos && Names::DefaultAgainMessage("whiterun").find("default") != std::string::npos, "not-a-place and delete messages");
 		Check(Names::PluginNotLoadedMessage("Raven Rock", "Dragonborn.esm") == "jumpto: Raven Rock is in Dragonborn.esm, which isn't loaded", "plugin not loaded");
+	}
+
+
+	// People by name: matching, ranking, selectors, paging.
+	{
+		using Npc::Level;
+		Check(Npc::Words("Shor's Stone, Jarl") == std::vector<std::string>{ "shors", "stone", "jarl" } && Npc::Words("Argis the Bulwark") == std::vector<std::string>{ "argis", "the", "bulwark" }, "words of a name");
+		Check(Npc::Words("Kodlak Whitemane").size() == 2 && Npc::Words(" - ").empty() && Npc::Words("Jon-Battle Born") == std::vector<std::string>{ "jon", "battle", "born" }, "words split at hyphens and spaces");
+		Check(Npc::MatchLevel("Teldryn Sero", "teldryn sero") == Level::kExact && Npc::MatchLevel("Teldryn Sero", "TELDRYN-SERO") == Level::kExact, "exact name");
+		Check(Npc::MatchLevel("Teldryn Sero", "teldryn") == Level::kWords && Npc::MatchLevel("Ulfric Stormcloak", "ulfric") == Level::kWords && Npc::MatchLevel("Ulfric Stormcloak", "stormcloak ulfric") == Level::kWords, "whole words");
+		Check(Npc::MatchLevel("Teldryn Sero", "teld") == Level::kPrefix && Npc::MatchLevel("Ulfric Stormcloak", "ulf storm") == Level::kPrefix, "the beginning of words");
+		Check(Npc::MatchLevel("Teldryn Sero", "dryn") == Level::kNone && Npc::MatchLevel("Teldryn Sero", "") == Level::kNone && Npc::MatchLevel("Teldryn Sero", "sero teldryn x") == Level::kNone, "no match in the middle of a word, empty, or an extra word");
+		const std::vector<std::string> names{ "Lydia", "Lydia the Brave", "Ulfric Stormcloak", "Bandit", "Bandit Chief", "Cicero", "Cicero" };
+		const auto lydia = Npc::Match(names, "lydia");
+		Check(lydia.level == Level::kExact && lydia.indices == std::vector<std::size_t>{ 0 }, "an exact name beats longer names with the same word");
+		const auto bandits = Npc::Match(names, "bandit");
+		Check(bandits.level == Level::kExact && bandits.indices == std::vector<std::size_t>{ 3 }, "Bandit is exact");
+		const auto stormcloak = Npc::Match(names, "storm");
+		Check(stormcloak.level == Level::kPrefix && stormcloak.indices == std::vector<std::size_t>{ 2 }, "a prefix when nothing is exact or whole");
+		const auto brave = Npc::Match(names, "brave");
+		Check(brave.level == Level::kWords && brave.indices == std::vector<std::size_t>{ 1 }, "a whole word of a longer name");
+		Check(Npc::Match(names, "nobody").indices.empty() && Npc::Match(names, "nobody").level == Level::kNone, "no match");
+		Check(Npc::Match(names, "cicero").indices == std::vector<std::size_t>{ 5, 6 }, "two with the same name");
+
+		// Ranking: an enabled, living, unique actor beats the rest.
+		const auto person = [](std::uint32_t a_id, std::string a_name, bool a_enabled, bool a_alive, bool a_unique, float a_distance) {
+			Npc::Candidate candidate;
+			candidate.id = a_id;
+			candidate.base = 1;
+			candidate.name = std::move(a_name);
+			candidate.enabled = a_enabled;
+			candidate.alive = a_alive;
+			candidate.unique = a_unique;
+			candidate.distance = a_distance;
+			return candidate;
+		};
+		std::vector<Npc::Candidate> cicero{ person(1, "Cicero", false, true, true, -1), person(2, "Cicero", true, true, true, -1), person(3, "Cicero", false, true, true, -1) };
+		Check(Npc::AutoPick(cicero) == 1u, "Cicero: the one enabled actor of three");
+		std::vector<Npc::Candidate> ulfric{ person(1, "Ulfric", true, true, true, 500), person(2, "Ulfric", true, false, true, 100), person(3, "Ulfric", false, true, true, -1), person(4, "Ulfric", true, true, true, -1) };
+		Check(!Npc::AutoPick(ulfric).has_value(), "two enabled living unique actors: ask");
+		ulfric[3].enabled = false;
+		Check(Npc::AutoPick(ulfric) == 0u, "one enabled, living, unique actor wins over a dead one and a disabled one");
+		Check(Npc::AutoPick(std::vector<Npc::Candidate>{ person(1, "Bandit", true, true, false, -1) }) == 0u, "a single actor is taken, unique or not");
+		Check(!Npc::AutoPick(std::vector<Npc::Candidate>{ person(1, "Bandit", true, true, false, -1), person(2, "Bandit", true, true, false, -1) }).has_value(), "a crowd of non-unique actors: ask");
+		Check(Npc::AutoPick(std::vector<Npc::Candidate>{ person(1, "Dead", true, false, true, -1) }) == 0u, "a single dead actor is taken");
+		Check(!Npc::AutoPick(std::vector<Npc::Candidate>{}).has_value(), "no candidates");
+		std::vector<Npc::Candidate> crowd{ person(5, "Bandit", true, true, false, -1), person(3, "Bandit", true, true, false, 300), person(4, "Bandit", false, true, false, 100), person(2, "Bandit", true, true, false, -1) };
+		Npc::SortForList(crowd);
+		Check(crowd[0].id == 4 && crowd[1].id == 3 && crowd[2].id == 2 && crowd[3].id == 5, "nearest first, then the others by form ID");
+		std::vector<Npc::Candidate> mixed{ person(9, "Zed", true, true, false, -1), person(8, "Amy", true, true, false, -1), person(7, "Bob", true, true, true, -1) };
+		Npc::SortForList(mixed);
+		Check(mixed[0].id == 7 && mixed[1].id == 8 && mixed[2].id == 9, "without distances: the preferred actor first, then by name");
+
+		// What the user typed.
+		auto q = Npc::ParseQuery("cicero --2--");
+		Check(q.text == "cicero" && q.number == 2u && !q.nearest && !q.force && !q.formId, "a number selector");
+		q = Npc::ParseQuery("  Bandit nearest ");
+		Check(q.text == "Bandit" && q.nearest && !q.number, "nearest");
+		q = Npc::ParseQuery("Teldryn Sero force");
+		Check(q.text == "Teldryn Sero" && q.force, "force");
+		q = Npc::ParseQuery("bandit --12-- force");
+		Check(q.text == "bandit" && q.number == 12u && q.force, "selectors in any order");
+		q = Npc::ParseQuery("bandit force --3--");
+		Check(q.text == "bandit" && q.number == 3u && q.force, "selectors in the other order");
+		q = Npc::ParseQuery("lydia --0--");
+		Check(q.text == "lydia --0--" && !q.number, "--0-- is not a selector");
+		q = Npc::ParseQuery("a --x-- b");
+		Check(q.text == "a --x-- b", "text with dashes in it stays");
+		q = Npc::ParseQuery("0x000A2C92");
+		Check(q.formId == 0x000A2C92u && q.text == "0x000A2C92", "a form ID with 0x");
+		q = Npc::ParseQuery("000A2C92 force");
+		Check(q.formId == 0x000A2C92u && q.force, "a form ID with eight digits");
+		q = Npc::ParseQuery("A2C92");
+		Check(!q.formId && q.text == "A2C92", "fewer than eight digits is a name");
+		q = Npc::ParseQuery("nearest");
+		Check(q.text.empty() && q.nearest, "only a selector leaves no name");
+
+		// Paging.
+		Npc::Pager pager;
+		pager.Reset(45);
+		Check(pager.Pages() == 3 && pager.Page() == 0 && pager.First() == 0 && pager.End() == 20 && pager.HasNext() && !pager.HasPrev(), "45 items: 3 pages of 20");
+		pager.Next();
+		pager.Next();
+		Check(pager.Page() == 2 && pager.First() == 40 && pager.End() == 45 && !pager.HasNext() && pager.HasPrev(), "the last page is short");
+		pager.Next();
+		Check(pager.Page() == 2, "next on the last page stays");
+		pager.Prev();
+		pager.Prev();
+		pager.Prev();
+		Check(pager.Page() == 0, "prev on the first page stays");
+		pager.Reset(20);
+		Check(pager.Pages() == 1 && pager.End() == 20 && !pager.HasNext(), "exactly one page");
+		pager.Reset(0);
+		Check(pager.Pages() == 1 && pager.End() == 0, "empty list");
+		Check(Npc::ParseListArgs("next").nav == Npc::Nav::kNext && Npc::ParseListArgs(" PREV ").nav == Npc::Nav::kPrev && Npc::ParseListArgs("previous").nav == Npc::Nav::kPrev, "next and prev");
+		Check(Npc::ParseListArgs("jarl").nav == Npc::Nav::kNone && Npc::ParseListArgs("jarl").text == "jarl" && Npc::ParseListArgs("").text.empty(), "text, or nothing");
+
+		// Texts.
+		auto line = person(1, "Cicero", false, false, true, 240.4f);
+		line.place = "Dawnstar";
+		Check(Npc::ListLine(3, line) == "  3. Cicero  Dawnstar  240 units  (dead)  (disabled)", "a list line");
+		Check(Npc::ListLine(1, person(1, "Lydia", true, true, true, -1)) == "  1. Lydia", "a plain list line");
+		Check(Npc::ChooseHeader(3, "cicero") == "jumpto: 3 people match 'cicero'; pick one with 'jumpto npc cicero --N--'" && Npc::ChooseHeader(135, "bandit").ends_with("(or 'nearest')"), "the choose header");
+		Check(Npc::MoreLine(115) == "  ... and 115 more (type more of the name)", "the more line");
+		Check(Npc::NotInWorldMessage("Argis the Bulwark", "disabled") == "jumpto: Argis the Bulwark isn't in the world right now (disabled); 'jumpto npc Argis the Bulwark force' goes to their spot anyway", "the disabled message");
+		Check(Npc::NotHereMessage("Lydia") == "jumpto: Lydia isn't here now; this is where they're placed", "the not-here message");
+	}
+
+	// The placed-actor reader, on small plugins built in memory.
+	{
+		// A.esm: interior cell 0x800 with a persistent actor 0x801 and a temporary one 0x802 that starts disabled;
+		// a worldspace 0x810 with an exterior cell 0x811 and a temporary actor 0x812.
+		const Bytes a = Cat({ Header({}),
+			InteriorCell(0x800, Achr(0x400, 0x801, 0x900, 1, 2, 3), Achr(0x800, 0x802, 0x901, 4, 5, 6)),
+			ExteriorCell(0x810, 0x811, Achr(0, 0x812, 0x902, 4100, 8200, 50)) });
+		// B.esp (master A.esm): moves 0x801, deletes 0x802, places a new actor 0x800 of its own in the same cell.
+		const Bytes b = Cat({ Header({ "A.esm" }),
+			InteriorCell(0x00000800, Achr(0x400, 0x00000801, 0x00000900, 10, 20, 30), Cat({ Achr(0x20, 0x00000802, 0x00000901, 0, 0, 0), Achr(0, 0x01000800, 0x00000903, 7, 8, 9) })) });
+		const std::vector<PlacedActors::MemoryFile> files{ { "A.esm", a }, { "B.esp", b } };
+		const auto result = PlacedActors::ScanMemory(files);
+		Check(result.filesRead == 2 && result.filesFailed == 0 && result.records == 6, std::format("two plugins, six ACHR records ({} read, {} failed, {} records; {})", result.filesRead, result.filesFailed, result.records,
+												  result.notes.empty() ? "" : result.notes.front()));
+		Check(result.deleted == 1 && result.unreadable == 0 && result.placed.size() == 3, std::format("the winner deletes one; three placements remain ({}, {} unreadable)", result.placed.size(), result.unreadable));
+		const auto find = [&](std::uint32_t a_local, std::string_view a_owner) -> const PlacedActors::Placed* {
+			for (const auto& placed : result.placed) {
+				if (placed.ref.local == a_local && placed.ref.owner == a_owner) {
+					return &placed;
+				}
+			}
+			return nullptr;
+		};
+		const auto* moved = find(0x801, "A.esm");
+		Check(moved && moved->x == 10 && moved->y == 20 && moved->z == 30 && moved->plugin == "B.esp" && moved->persistent && !moved->disabled, "the later plugin's override wins");
+		Check(moved && !moved->world && moved->cell.local == 0x800 && moved->cell.owner == "A.esm" && moved->base.local == 0x900 && moved->base.owner == "A.esm", "an interior placement: cell and base as master forms, no worldspace");
+		Check(!find(0x802, "A.esm"), "a deleted placement is gone");
+		const auto* own = find(0x800, "B.esp");
+		Check(own && own->x == 7 && own->y == 8 && own->z == 9 && own->base.local == 0x903 && own->base.owner == "A.esm" && !own->persistent, "a new placement of the later plugin");
+		const auto* outside = find(0x812, "A.esm");
+		Check(outside && outside->x == 4100 && outside->y == 8200 && outside->world && outside->world->local == 0x810 && outside->world->owner == "A.esm" && outside->cell.local == 0x811, "an exterior placement knows its worldspace from the cell's group");
+		const auto only = PlacedActors::ScanMemory(std::vector<PlacedActors::MemoryFile>{ { "A.esm", a } });
+		Check(only.placed.size() == 3 && find(0x802, "A.esm") == nullptr, "without B the first plugin's records stand");
+		const auto bad = PlacedActors::ScanMemory(std::vector<PlacedActors::MemoryFile>{ { "Bad.esp", Bytes(10, 0) } });
+		Check(bad.filesFailed == 1 && bad.placed.empty(), "an unreadable file is counted, not fatal");
+		const auto key = PlacedActors::ParseKey("Skyrim.esm:012EB7");
+		Check(key && key->owner == "Skyrim.esm" && key->local == 0x12EB7 && !PlacedActors::ParseKey("None") && !PlacedActors::ParseKey("Skyrim.esm:") && !PlacedActors::ParseKey(":12"), "skqe's form text");
 	}
 
 	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);

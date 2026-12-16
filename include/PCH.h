@@ -16,6 +16,9 @@
 #include <tuple>
 #include <cmath>
 #include <initializer_list>
+#include <atomic>
+#include <memory>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <vector>

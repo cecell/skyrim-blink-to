@@ -2,10 +2,16 @@
 
 #include "Entry.h"
 #include "Names.h"
+#include "Npc.h"
 #include "Parse.h"
+#include "PlacedActors.h"
 #include "Places.h"
 
 #include <chrono>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Jump
 {
@@ -439,6 +445,83 @@ namespace Jump
 			return true;
 		}
 
+		// A spot beside a person, facing them: 120 units in front of them (the way they face), then the other
+		// directions around them, then the same at 200. The floor there must be walkable and at their height,
+		// the line from them to the spot clear, and there must be body room (nothing within reach around it,
+		// and headroom). Returns false if no direction works.
+		bool PlaceBeside(RE::PlayerCharacter* a_player, RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_target, float a_targetHeading, std::string_view a_name)
+		{
+			auto* world = a_cell->GetbhkWorld();
+			if (!world) {
+				return false;
+			}
+			RE::CFilter filter;
+			a_player->GetCollisionFilterInfo(filter);
+			constexpr float kStep = Entry::kPi / 4;
+			constexpr std::array<float, 8> kTurns{ 0.0f, 1.0f, -1.0f, 2.0f, -2.0f, 3.0f, -3.0f, 4.0f };
+			for (const float distance : { 120.0f, 200.0f }) {
+				for (const float turn : kTurns) {
+					const float       angle = a_targetHeading + turn * kStep;
+					const float       dx = std::sin(angle);
+					const float       dy = std::cos(angle);
+					const RE::NiPoint3 spot{ a_target.x + dx * distance, a_target.y + dy * distance, a_target.z };
+					const auto        ground = Ray(world, filter, { spot.x, spot.y, a_target.z + 150.0f }, { spot.x, spot.y, a_target.z - 250.0f });
+					if (!ground || ground->normalZ < kMinNormalZ || std::abs(ground->pos.z - a_target.z) > 150.0f) {
+						continue;
+					}
+					// A clear line at chest height from just outside the person to the spot.
+					const RE::NiPoint3 from{ a_target.x + dx * 40.0f, a_target.y + dy * 40.0f, a_target.z + 100.0f };
+					if (Ray(world, filter, from, { spot.x, spot.y, a_target.z + 100.0f })) {
+						continue;
+					}
+					if (Ray(world, filter, { spot.x, spot.y, ground->pos.z + 10.0f }, { spot.x, spot.y, ground->pos.z + 130.0f }) || !Open(world, filter, ground->pos)) {
+						continue;
+					}
+					const RE::NiPoint3 pos{ spot.x, spot.y, ground->pos.z + 16.0f };
+					a_player->SetPosition(pos, true);
+					a_player->SetHeading(Entry::WrapHeading(std::atan2(a_target.x - spot.x, a_target.y - spot.y)));
+					Print(std::format("jumpto: beside {} ({:.0f} units away, at {:.0f}, {:.0f}, {:.0f})", a_name, distance, pos.x, pos.y, pos.z));
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Whether the person is really around the spot that was loaded. Indoors: in that cell. Outdoors
+		// they may have walked into a neighbouring grid cell, so the same worldspace, loaded and near.
+		bool IsHere(RE::TESObjectREFR* a_ref, const RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_spot)
+		{
+			if (a_cell->IsInteriorCell()) {
+				return a_ref->GetParentCell() == a_cell;
+			}
+			return a_ref->GetWorldspace() == a_cell->GetRuntimeData().worldSpace && a_ref->Is3DLoaded() &&
+			       a_ref->GetPosition().GetDistance(a_spot) < kCellSize * 1.5f;
+		}
+
+		// The cell has loaded: look the actor up by form ID and stand beside where they really are now; if they
+		// aren't in this cell any more (moved, replaced, cleaned up), stay at the placed spot.
+		void PlaceBesidePerson(RE::PlayerCharacter* a_player, RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_placed, RE::FormID a_ref, const std::string& a_name)
+		{
+			auto*        ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_ref);
+			RE::NiPoint3 pos = a_placed;
+			float        heading = 0;
+			bool         here = false;
+			if (ref && !ref->IsDeleted() && !ref->IsDisabled() && IsHere(ref, a_cell, a_placed)) {
+				pos = ref->GetPosition();
+				heading = ref->GetAngleZ();
+				here = true;
+			}
+			if (!here) {
+				Print(Npc::NotHereMessage(a_name));
+				PlaceAtPoint(a_player, a_cell, pos);
+				return;
+			}
+			if (!PlaceBeside(a_player, a_cell, pos, heading, a_name)) {
+				Print(std::format("jumpto: no clear spot beside {}; looking for the nearest open spot", a_name));
+				PlaceAtPoint(a_player, a_cell, pos);
+			}
+		}
+
 		// ---------- the jump, frame by frame ----------
 
 		enum class Phase
@@ -484,6 +567,8 @@ namespace Jump
 			int                groundedFrames{ 0 };
 			int                corrections{ 0 };
 			Clock::time_point  lastCorrection;
+			RE::FormID         personRef{ 0 };  // jumpto npc: the actor to stand beside once the cell has loaded
+			std::string        personName;
 		};
 
 		struct Marker
@@ -639,7 +724,9 @@ namespace Jump
 					}
 					const bool settled = now - job.attachedAt >= kSettle && now - job.loaded3DChanged >= kStable;
 					if (settled || now - job.attachedAt >= kSettleMax) {
-						if (job.exact && job.nearPoint && !job.interior) {
+						if (job.personRef) {
+							PlaceBesidePerson(player, cell, job.exact ? *job.exact : player->GetPosition(), job.personRef, job.personName);
+						} else if (job.exact && job.nearPoint && !job.interior) {
 							if (!PlaceAtPoint(player, cell, *job.exact)) {
 								Print("jumpto: the cell has no collision loaded; staying where the game put you");
 							}
@@ -1552,6 +1639,474 @@ namespace Jump
 			GoExterior(job);
 		}
 
+		// ---------- people by name ----------
+		//
+		// The index has two sources merged by the reference's form ID. LIVE: every actor reference in memory, with
+		// its base's current name and its current cell and position; it wins, since NPCs walk around, follow you or
+		// are moved by mods and quests. PLUGINS: the placed actors (ACHR) of the load order that are not in memory
+		// (a temporary actor's form doesn't exist until its cell loads), read once in the background with skqe;
+		// the name comes from the live NPC record, so translations work. Leveled placements have no name until
+		// they are loaded, so they appear only through the live part.
+
+		struct ScanState
+		{
+			std::atomic<bool>                            started{ false };
+			std::atomic<bool>                            done{ false };
+			std::shared_ptr<const PlacedActors::Result>  result;  // set before done
+			std::mutex                                   mutex;
+		};
+		ScanState g_scan;
+
+		struct Person
+		{
+			RE::FormID         ref{ 0 };
+			RE::FormID         base{ 0 };
+			std::string        name;
+			bool               live{ false };
+			bool               interior{ false };
+			RE::TESObjectCELL* cell{ nullptr };   // an interior's cell; the loaded cell of a live actor
+			RE::TESWorldSpace* world{ nullptr };  // an exterior's worldspace
+			RE::NiPoint3       pos;
+			bool               disabled{ false };
+			bool               dead{ false };
+			bool               unique{ false };
+			std::string        place;
+		};
+
+		struct LastChoice
+		{
+			std::string             key;  // the normalized query
+			std::vector<RE::FormID> ids;  // the list as it was shown, so --N-- means what was printed
+		};
+		LastChoice                g_lastChoice;
+		Npc::Pager                g_pager;
+		std::vector<std::string>  g_pageLines;
+		std::string               g_pageWhat;
+
+		std::string CellText(const RE::TESObjectCELL* a_cell)
+		{
+			if (!a_cell) {
+				return {};
+			}
+			const auto* name = a_cell->GetName();
+			if (name && *name) {
+				return name;
+			}
+			const auto* edid = a_cell->GetFormEditorID();
+			return edid && *edid ? std::string{ edid } : std::format("cell {:08X}", a_cell->GetFormID());
+		}
+
+		std::string PlaceText(const RE::TESObjectCELL* a_interior, const RE::TESWorldSpace* a_world, const RE::NiPoint3& a_pos, const char* a_location)
+		{
+			if (a_interior) {
+				return CellText(a_interior);
+			}
+			auto text = std::format("{} {},{}", a_world ? ShortName(a_world) : std::string{ "?" }, Entry::GridOf(a_pos.x), Entry::GridOf(a_pos.y));
+			if (a_location && *a_location) {
+				text = std::format("{} ({})", a_location, text);
+			}
+			return text;
+		}
+
+		// The runtime form ID of a plugin's form (0 if the plugin isn't loaded).
+		class IdMaker
+		{
+		public:
+			RE::FormID operator()(const PlacedActors::FormKey& a_key)
+			{
+				auto it = _files.find(a_key.owner);
+				if (it == _files.end()) {
+					const auto* file = RE::TESDataHandler::GetSingleton()->LookupModByName(a_key.owner);
+					it = _files.emplace(a_key.owner, file && file->compileIndex != 0xFF ? file : nullptr).first;
+				}
+				const auto* file = it->second;
+				if (!file) {
+					return 0;
+				}
+				return file->IsLight() ? (0xFE000000u | (static_cast<std::uint32_t>(file->GetSmallFileCompileIndex()) << 12) | (a_key.local & 0xFFFu)) :
+				                         (static_cast<std::uint32_t>(file->compileIndex) << 24) | (a_key.local & 0xFFFFFFu);
+			}
+
+		private:
+			std::unordered_map<std::string, const RE::TESFile*> _files;
+		};
+
+		// At kDataLoaded: the load order, and a worker that reads the placed actors of every plugin.
+		void StartPlacedScan()
+		{
+			if (g_scan.started.exchange(true)) {
+				return;
+			}
+			std::vector<PlacedActors::File> files;
+			std::error_code                 ec;
+			const auto                      data = std::filesystem::absolute(std::filesystem::path("Data"), ec);
+			for (const auto* file : RE::TESDataHandler::GetSingleton()->files) {
+				if (file && file->compileIndex != 0xFF) {
+					const std::string name{ file->GetFilename() };
+					files.push_back({ name, data / name });
+				}
+			}
+			SKSE::log::info("jumpto: reading the placed actors of {} plugins in the background", files.size());
+			std::thread([files = std::move(files)] {
+				auto result = std::make_shared<PlacedActors::Result>(PlacedActors::Scan(files, nullptr));
+				SKSE::log::info("jumpto: placed actors read in {:.0f} ms: {} placements kept ({} ACHR records in {} plugins, {} plugins without, {} failed, {} deleted by the winner, {} unreadable)",
+					result->milliseconds, result->placed.size(), result->records, result->filesRead, result->filesWithout, result->filesFailed, result->deleted, result->unreadable);
+				for (const auto& note : result->notes) {
+					SKSE::log::warn("jumpto: {}", note);
+				}
+				{
+					const std::lock_guard lock{ g_scan.mutex };
+					g_scan.result = std::move(result);
+				}
+				g_scan.done = true;
+			}).detach();
+		}
+
+		float DistanceTo(RE::PlayerCharacter* a_player, const Person& a_person)
+		{
+			const auto* here = a_player->GetParentCell();
+			if (!here) {
+				return -1.0f;
+			}
+			const bool inInterior = here->IsInteriorCell();
+			if (a_person.interior ? !(inInterior && a_person.cell == here) : (inInterior || a_player->GetWorldspace() != a_person.world)) {
+				return -1.0f;
+			}
+			const auto pos = a_player->GetPosition();
+			return std::sqrt((pos.x - a_person.pos.x) * (pos.x - a_person.pos.x) + (pos.y - a_person.pos.y) * (pos.y - a_person.pos.y) +
+			                 (pos.z - a_person.pos.z) * (pos.z - a_person.pos.z));
+		}
+
+		// Everyone: the actors in memory, then the placed actors from the plugins that aren't.
+		std::vector<Person> BuildPeople()
+		{
+			std::vector<Person>        people;
+			std::unordered_set<RE::FormID> seen;
+			// Only collect under the form map's lock. Everything below may look forms up, which takes that
+			// lock again: while another thread waits to write, that would never return.
+			std::vector<RE::Actor*> actors;
+			{
+				auto [map, lock] = RE::TESForm::GetAllForms();
+				const RE::BSReadLockGuard guard{ lock };
+				if (map) {
+					for (const auto& [id, form] : *map) {
+						if (form && form->Is(RE::FormType::ActorCharacter)) {
+							actors.push_back(static_cast<RE::Actor*>(form));
+						}
+					}
+				}
+			}
+			{
+				for (auto* actor : actors) {
+					if (actor->IsPlayerRef() || actor->IsDeleted()) {
+						continue;
+					}
+					const auto* base = actor->GetActorBase();
+					const char* name = base ? base->GetName() : nullptr;
+					auto*       cell = actor->GetParentCell();
+					if (!name || !*name || !cell) {
+						continue;
+					}
+					Person person;
+					person.ref = actor->GetFormID();
+					person.base = base->GetFormID();
+					person.name = name;
+					person.live = true;
+					person.interior = cell->IsInteriorCell();
+					person.cell = cell;
+					person.world = person.interior ? nullptr : cell->GetRuntimeData().worldSpace;
+					if (!person.interior && !person.world) {
+						continue;
+					}
+					person.pos = actor->GetPosition();
+					person.disabled = actor->IsDisabled();
+					person.dead = actor->IsDead();
+					person.unique = base->IsUnique();
+					const auto* location = actor->GetCurrentLocation();
+					person.place = PlaceText(person.interior ? cell : nullptr, person.world, person.pos, location ? location->GetName() : nullptr);
+					seen.insert(person.ref);
+					people.push_back(std::move(person));
+				}
+			}
+			std::shared_ptr<const PlacedActors::Result> placed;
+			if (g_scan.done) {
+				const std::lock_guard lock{ g_scan.mutex };
+				placed = g_scan.result;
+			} else if (g_scan.started) {
+				Print("jumpto: the plugins are still being read for people who aren't in memory; using the actors in memory for now");
+			}
+			if (placed) {
+				IdMaker ids;
+				for (const auto& entry : placed->placed) {
+					const auto ref = ids(entry.ref);
+					if (!ref || seen.contains(ref)) {
+						continue;
+					}
+					auto* base = RE::TESForm::LookupByID<RE::TESNPC>(ids(entry.base));
+					const char* name = base ? base->GetName() : nullptr;
+					if (!name || !*name) {
+						continue;  // a leveled actor (no name until it is loaded), or not an NPC
+					}
+					Person person;
+					person.ref = ref;
+					person.base = base->GetFormID();
+					person.name = name;
+					person.pos = { entry.x, entry.y, entry.z };
+					person.disabled = entry.disabled;
+					person.unique = base->IsUnique();
+					if (entry.world) {
+						person.world = RE::TESForm::LookupByID<RE::TESWorldSpace>(ids(*entry.world));
+						if (!person.world) {
+							continue;
+						}
+					} else {
+						person.interior = true;
+						person.cell = RE::TESForm::LookupByID<RE::TESObjectCELL>(ids(entry.cell));
+						if (!person.cell) {
+							continue;
+						}
+					}
+					person.place = PlaceText(person.interior ? person.cell : nullptr, person.world, person.pos, nullptr);
+					people.push_back(std::move(person));
+				}
+			}
+			return people;
+		}
+
+		Npc::Candidate CandidateOf(RE::PlayerCharacter* a_player, const Person& a_person)
+		{
+			Npc::Candidate candidate;
+			candidate.id = a_person.ref;
+			candidate.base = a_person.base;
+			candidate.name = a_person.name;
+			candidate.place = a_person.place;
+			candidate.enabled = !a_person.disabled;
+			candidate.alive = !a_person.dead;
+			candidate.unique = a_person.unique;
+			candidate.distance = DistanceTo(a_player, a_person);
+			return candidate;
+		}
+
+		// An interior with no way to stand in it: a holding cell (an actor parked while a quest needs them).
+		bool IsHoldingCell(const Person& a_person)
+		{
+			if (!a_person.interior || !a_person.cell) {
+				return false;
+			}
+			std::string text = CellText(a_person.cell);
+			if (const auto* edid = a_person.cell->GetFormEditorID(); edid && *edid) {
+				text += edid;
+			}
+			return Names::Normalize(text).find("holdingcell") != std::string::npos;
+		}
+
+		void GoPerson(RE::PlayerCharacter* a_player, const Person& a_person, bool a_force)
+		{
+			if (!a_force) {
+				if (a_person.disabled) {
+					Print(Npc::NotInWorldMessage(a_person.name, "disabled"));
+					return;
+				}
+				if (IsHoldingCell(a_person)) {
+					Print(Npc::NotInWorldMessage(a_person.name, "in a holding cell"));
+					return;
+				}
+			}
+			Print(std::format("jumpto: {}{} is in {}", a_person.name, a_person.dead ? " (dead; going to the body)" : "", a_person.place));
+			Job job;
+			job.personRef = a_person.ref;
+			job.personName = a_person.name;
+			job.exact = a_person.pos;
+			job.world = a_person.world;
+			job.interior = a_person.interior ? a_person.cell : nullptr;
+			job.x = Entry::GridOf(a_person.pos.x);
+			job.y = Entry::GridOf(a_person.pos.y);
+			if (a_person.live && a_person.cell && a_person.cell == a_player->GetParentCell()) {
+				// Already in this loaded cell: just move beside them, no loading.
+				Start(job, [] {});
+				if (g_job) {
+					const auto now = Clock::now();
+					g_job->attached = true;
+					g_job->attachedAt = now - 2s;
+					g_job->loaded3D = Count3D(a_person.cell);
+					g_job->loaded3DChanged = now - 1s;
+				}
+				return;
+			}
+			if (a_person.interior) {
+				GoInterior(job);
+			} else {
+				GoExterior(job);
+			}
+		}
+
+		// Finds the people for a typed name or form ID, ranked.
+		struct Found
+		{
+			std::vector<Person>         people;
+			std::vector<Npc::Candidate> sorted;
+			std::unordered_map<RE::FormID, std::size_t> byId;  // into people
+		};
+
+		Found FindPeople(RE::PlayerCharacter* a_player, const Npc::Query& a_query)
+		{
+			Found found;
+			found.people = BuildPeople();
+			std::vector<std::size_t> hits;
+			if (a_query.formId) {
+				for (std::size_t i = 0; i < found.people.size(); ++i) {
+					if (found.people[i].ref == *a_query.formId || found.people[i].base == *a_query.formId) {
+						hits.push_back(i);
+					}
+				}
+			} else {
+				std::vector<std::string> names;
+				names.reserve(found.people.size());
+				for (const auto& person : found.people) {
+					names.push_back(person.name);
+				}
+				hits = Npc::Match(names, a_query.text).indices;
+			}
+			for (const auto i : hits) {
+				found.sorted.push_back(CandidateOf(a_player, found.people[i]));
+				found.byId[found.people[i].ref] = i;
+			}
+			Npc::SortForList(found.sorted);
+			return found;
+		}
+
+		// "jumpto npc <name>" and "jumpto <name>" once nothing else has that name.
+		void GoPeople(RE::PlayerCharacter* a_player, const Npc::Query& a_query, Found& a_found)
+		{
+			auto&       sorted = a_found.sorted;
+			const auto  key = Names::Normalize(a_query.text);
+			std::optional<RE::FormID> chosen;
+			if (a_query.number) {
+				// --N--: the list as it was last shown for this name, else a fresh one.
+				std::vector<RE::FormID> ids;
+				if (g_lastChoice.key == key && !g_lastChoice.ids.empty()) {
+					ids = g_lastChoice.ids;
+				} else {
+					for (const auto& candidate : sorted) {
+						ids.push_back(candidate.id);
+					}
+				}
+				if (*a_query.number > ids.size()) {
+					Print(Npc::NumberRangeMessage(*a_query.number, ids.size()));
+					return;
+				}
+				chosen = ids[*a_query.number - 1];
+			} else if (a_query.nearest) {
+				chosen = sorted.front().id;  // the list is nearest first
+			} else if (const auto pick = Npc::AutoPick(sorted)) {
+				chosen = sorted[*pick].id;
+			}
+			if (chosen) {
+				const auto it = a_found.byId.find(*chosen);
+				if (it == a_found.byId.end()) {
+					// The list shown earlier names someone who is not in this index any more.
+					Print(std::format("jumpto: that person is not in the index now; type jumpto npc {} again to see the list", a_query.text));
+					g_lastChoice = {};
+					return;
+				}
+				g_lastChoice = {};
+				GoPerson(a_player, a_found.people[it->second], a_query.force);
+				return;
+			}
+			// Several: a numbered list, nearest first.
+			g_lastChoice.key = key;
+			g_lastChoice.ids.clear();
+			for (const auto& candidate : sorted) {
+				g_lastChoice.ids.push_back(candidate.id);
+			}
+			Print(Npc::ChooseHeader(sorted.size(), a_query.text));
+			for (std::size_t i = 0; i < sorted.size() && i < Npc::kListMax; ++i) {
+				Print(Npc::ListLine(i + 1, sorted[i]));
+			}
+			if (sorted.size() > Npc::kListMax) {
+				Print(Npc::MoreLine(sorted.size() - Npc::kListMax));
+			}
+		}
+
+		void PersonCommand(RE::PlayerCharacter* a_player, std::string_view a_rest)
+		{
+			const auto query = Npc::ParseQuery(a_rest);
+			if (query.text.empty()) {
+				Print("jumpto npc <name> [--N--|nearest] [force]    go to a person by name or form ID; jumpto npcs [text] lists people");
+				return;
+			}
+			auto found = FindPeople(a_player, query);
+			if (found.sorted.empty()) {
+				Print(Npc::NoOneMessage(query.text));
+				return;
+			}
+			GoPeople(a_player, query, found);
+		}
+
+		void PrintPage()
+		{
+			Print(Npc::PageHeader(g_pager, g_pageWhat));
+			for (auto i = g_pager.First(); i < g_pager.End(); ++i) {
+				Print(g_pageLines[i]);
+			}
+		}
+
+		// jumpto npcs [text] | next | prev
+		void ListPeople(RE::PlayerCharacter* a_player, std::string_view a_rest)
+		{
+			const auto args = Npc::ParseListArgs(a_rest);
+			if (args.nav != Npc::Nav::kNone) {
+				if (g_pageLines.empty()) {
+					Print("jumpto: no list yet; type jumpto npcs [text] first");
+					return;
+				}
+				args.nav == Npc::Nav::kNext ? g_pager.Next() : g_pager.Prev();
+				PrintPage();
+				return;
+			}
+			const auto people = BuildPeople();
+			std::vector<Npc::Candidate> items;
+			if (args.text.empty()) {
+				// Unique NPCs only, one line each: the actor that is enabled and alive if there is one.
+				std::unordered_map<RE::FormID, Npc::Candidate> best;
+				for (const auto& person : people) {
+					if (!person.unique) {
+						continue;
+					}
+					auto candidate = CandidateOf(a_player, person);
+					const auto score = [](const Npc::Candidate& a_candidate) { return (a_candidate.enabled ? 2 : 0) + (a_candidate.alive ? 1 : 0); };
+					if (const auto it = best.find(candidate.base); it == best.end() || score(candidate) > score(it->second)) {
+						best[candidate.base] = std::move(candidate);
+					}
+				}
+				for (auto& [base, candidate] : best) {
+					items.push_back(std::move(candidate));
+				}
+				g_pageWhat = "unique people";
+			} else {
+				std::vector<std::string> names;
+				names.reserve(people.size());
+				for (const auto& person : people) {
+					names.push_back(person.name);
+				}
+				for (const auto i : Npc::Match(names, args.text).indices) {
+					items.push_back(CandidateOf(a_player, people[i]));
+				}
+				g_pageWhat = std::format("people matching '{}'", args.text);
+			}
+			if (items.empty()) {
+				Print(Npc::NoOneMessage(args.text));
+				return;
+			}
+			std::ranges::sort(items, [](const Npc::Candidate& a_lhs, const Npc::Candidate& a_rhs) { return std::tie(a_lhs.name, a_lhs.id) < std::tie(a_rhs.name, a_rhs.id); });
+			g_pageLines.clear();
+			for (std::size_t i = 0; i < items.size(); ++i) {
+				g_pageLines.push_back(Npc::ListLine(i + 1, items[i]));
+			}
+			g_pager.Reset(items.size());
+			PrintPage();
+		}
+
 		void Usage()
 		{
 			Print("jumpto X,Y[:worldspace]      exterior cell X,Y of your worldspace (Tamriel from an interior), or of the one given");
@@ -1561,6 +2116,8 @@ namespace Jump
 			Print("                             any other = its entrance (jumpto :DLC2SolstheimWorld works too)");
 			Print("jumpto <place>               a place by its name: whiterun, winterhold, raven rock, ... or any map marker's name");
 			Print("jumpto places [text]         the built-in places (and map markers matching text)");
+			Print("jumpto <person>              a person by name: lydia, ulfric, teldryn sero (jumpto npc <name> [--N--|nearest] [force])");
+			Print("jumpto npcs [text]           list people (unique NPCs, or those matching text); next / prev for more pages");
 			Print("jumpto whereami              your position, cell and worldspace, and the jumpto line back here");
 			Print("jumpto save <name>           remember where you are     jumpto back <name>   go there again");
 			Print("jumpto listjumps [text]      saved jumps (with text in their name)   jumpto showjump <name>   where one is");
@@ -1618,6 +2175,14 @@ namespace Jump
 			ListPlaces(rest);
 			return;
 		}
+		if (EqualsNoCase(word, "npc")) {
+			PersonCommand(player, rest);
+			return;
+		}
+		if (EqualsNoCase(word, "npcs")) {
+			ListPeople(player, rest);
+			return;
+		}
 		if (EqualsNoCase(word, "reset")) {
 			if (isResetAll) {
 				ResetAll(resetAction);
@@ -1661,6 +2226,8 @@ namespace Jump
 				const Marker*                     marker = nullptr;
 				RE::TESWorldSpace*                alone = nullptr;
 				std::optional<std::string>        own;
+				std::optional<Found>              people;
+				const auto                        personQuery = Npc::ParseQuery(where);
 				const auto kind = Names::Decide(
 					false,
 					[&] {
@@ -1676,6 +2243,11 @@ namespace Jump
 					[&] {
 						marker = PickMarker(where);
 						return marker != nullptr;
+					},
+					[&] {
+						// Not an exact name of anything else: a person?
+						people = FindPeople(player, personQuery);
+						return !people->sorted.empty();
 					},
 					[&] {
 						alone = FindWorld(where);
@@ -1694,6 +2266,9 @@ namespace Jump
 					} else {
 						GoMarker(*marker);
 					}
+					return;
+				case Names::Target::kPerson:
+					GoPeople(player, personQuery, *people);
 					return;
 				case Names::Target::kWorld:
 					WorldAlone(alone, where);
@@ -1740,9 +2315,17 @@ namespace Jump
 	}
 
 	// A save is about to load, or a new game starts: a jump under way ends, with god mode as it was.
+	void OnDataLoaded()
+	{
+		StartPlacedScan();
+	}
+
 	void OnGameChange()
 	{
 		++g_epoch;
+		g_lastChoice = {};
+		g_pageLines.clear();
+		g_pager.Reset(0);
 		g_markers.clear();  // the forms of the old game are gone
 		g_markersBuilt = false;
 		if (g_job) {
