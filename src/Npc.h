@@ -57,12 +57,11 @@ namespace Npc
 	{
 		std::string                text;        // the name, selectors removed
 		std::optional<std::size_t> number;      // --N--
-		bool                       nearest{ false };
 		bool                       force{ false };
 		std::optional<std::uint32_t> formId;    // exactly 8 hex digits (a reference or a base)
 	};
-	// "lydia", "cicero --2--", "bandit nearest", "teldryn sero force", "0x00013BBF". The selectors are the
-	// last words: --N--, nearest, force (any order).
+	// "lydia", "cicero --2--", "teldryn sero force", "0x00013BBF". The selectors are the
+	// last words: --N--, force (any order).
 	Query ParseQuery(std::string_view a_text);
 
 	// ---------- paging (jumpto npcs) ----------
@@ -113,5 +112,6 @@ namespace Npc
 	std::string NotInWorldMessage(std::string_view a_name, std::string_view a_why);
 	std::string NotHereMessage(std::string_view a_name);
 	std::string NoOneMessage(std::string_view a_text);
+	std::string NotUniqueMessage(std::string_view a_text);
 	std::string NumberRangeMessage(std::size_t a_number, std::size_t a_count);
 }

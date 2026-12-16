@@ -109,12 +109,14 @@ person is never moved, enabled or changed.
   under a second, a big load order a few seconds. Leveled placements only appear while loaded.
 - **Several matches:** one enabled, living, unique actor (Cicero, Ulfric: the active one) is taken directly.
   Otherwise a numbered list of up to 20, nearest first, with place, distance, `(dead)` and `(disabled)`;
-  `jumpto npc <name> --N--` picks one, `nearest` takes the nearest.
+  `jumpto npc <name> --N--` picks one.
 - **Arriving:** in the same loaded cell you are moved beside them without loading; elsewhere the cell loads, the
   actor is looked up by form ID and their real position is used; if they aren't there you stay at the placed spot
   (`isn't here now; this is where they're placed`). A dead person: you go to the body. A disabled one or one in a
   holding cell: no jump, unless you add `force`.
-- **`jumpto npcs [text]`** lists unique people (or everyone matching the text), 20 per page, `next` / `prev`.
+- **Unique NPCs only:** the NPC record must have the unique flag, so guards, bandits and the like are left out. A few
+  named characters don't have it in the game's own data (Illia, for one), so they can't be found by name either.
+- **`jumpto npcs [text]`** lists them (those matching the text), 20 per page, `next` / `prev`.
 - **Order for `jumpto <text>`:** X,Y; your own spot for a place; a built-in place; a cell; a map marker; a
   person; a worldspace alone.
 

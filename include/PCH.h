@@ -19,6 +19,7 @@
 #include <atomic>
 #include <memory>
 #include <unordered_map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>

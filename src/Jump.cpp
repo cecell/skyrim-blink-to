@@ -1777,8 +1777,9 @@ namespace Jump
 			                 (pos.z - a_person.pos.z) * (pos.z - a_person.pos.z));
 		}
 
-		// Everyone: the actors in memory, then the placed actors from the plugins that aren't.
-		std::vector<Person> BuildPeople()
+		// Everyone with the unique flag: the actors in memory, then the placed actors from the plugins that
+		// aren't. a_others: the names of the NPCs left out because they aren't unique (guards, bandits ...).
+		std::vector<Person> BuildPeople(std::set<std::string>* a_others = nullptr)
 		{
 			std::vector<Person>        people;
 			std::unordered_set<RE::FormID> seen;
@@ -1805,6 +1806,12 @@ namespace Jump
 					const char* name = base ? base->GetName() : nullptr;
 					auto*       cell = actor->GetParentCell();
 					if (!name || !*name || !cell) {
+						continue;
+					}
+					if (!base->IsUnique()) {
+						if (a_others) {
+							a_others->insert(name);
+						}
 						continue;
 					}
 					Person person;
@@ -1846,6 +1853,12 @@ namespace Jump
 					const char* name = base ? base->GetName() : nullptr;
 					if (!name || !*name) {
 						continue;  // a leveled actor (no name until it is loaded), or not an NPC
+					}
+					if (!base->IsUnique()) {
+						if (a_others) {
+							a_others->insert(name);
+						}
+						continue;
 					}
 					Person person;
 					person.ref = ref;
@@ -1946,12 +1959,14 @@ namespace Jump
 			std::vector<Person>         people;
 			std::vector<Npc::Candidate> sorted;
 			std::unordered_map<RE::FormID, std::size_t> byId;  // into people
+			bool                        notUnique{ false };     // nobody, but NPCs without the unique flag match
 		};
 
 		Found FindPeople(RE::PlayerCharacter* a_player, const Npc::Query& a_query)
 		{
 			Found found;
-			found.people = BuildPeople();
+			std::set<std::string> others;
+			found.people = BuildPeople(&others);
 			std::vector<std::size_t> hits;
 			if (a_query.formId) {
 				for (std::size_t i = 0; i < found.people.size(); ++i) {
@@ -1972,6 +1987,17 @@ namespace Jump
 				found.byId[found.people[i].ref] = i;
 			}
 			Npc::SortForList(found.sorted);
+			if (hits.empty()) {
+				if (a_query.formId) {
+					auto*       form = RE::TESForm::LookupByID(*a_query.formId);
+					const auto* actor = form ? form->As<RE::Actor>() : nullptr;
+					const auto* base = actor ? actor->GetActorBase() : form ? form->As<RE::TESNPC>() : nullptr;
+					found.notUnique = base && !base->IsUnique();
+				} else {
+					const std::vector<std::string> names{ others.begin(), others.end() };
+					found.notUnique = !Npc::Match(names, a_query.text).indices.empty();
+				}
+			}
 			return found;
 		}
 
@@ -1996,8 +2022,6 @@ namespace Jump
 					return;
 				}
 				chosen = ids[*a_query.number - 1];
-			} else if (a_query.nearest) {
-				chosen = sorted.front().id;  // the list is nearest first
 			} else if (const auto pick = Npc::AutoPick(sorted)) {
 				chosen = sorted[*pick].id;
 			}
@@ -2032,12 +2056,12 @@ namespace Jump
 		{
 			const auto query = Npc::ParseQuery(a_rest);
 			if (query.text.empty()) {
-				Print("jumpto npc <name> [--N--|nearest] [force]    go to a person by name or form ID; jumpto npcs [text] lists people");
+				Print("jumpto npc <name> [--N--] [force]    go to a unique NPC by name or form ID; jumpto npcs [text] lists them");
 				return;
 			}
 			auto found = FindPeople(a_player, query);
 			if (found.sorted.empty()) {
-				Print(Npc::NoOneMessage(query.text));
+				Print(found.notUnique ? Npc::NotUniqueMessage(query.text) : Npc::NoOneMessage(query.text));
 				return;
 			}
 			GoPeople(a_player, query, found);
@@ -2064,15 +2088,13 @@ namespace Jump
 				PrintPage();
 				return;
 			}
-			const auto people = BuildPeople();
+			std::set<std::string> others;
+			const auto people = BuildPeople(&others);
 			std::vector<Npc::Candidate> items;
 			if (args.text.empty()) {
-				// Unique NPCs only, one line each: the actor that is enabled and alive if there is one.
+				// One line each: the actor that is enabled and alive if there is one.
 				std::unordered_map<RE::FormID, Npc::Candidate> best;
 				for (const auto& person : people) {
-					if (!person.unique) {
-						continue;
-					}
 					auto candidate = CandidateOf(a_player, person);
 					const auto score = [](const Npc::Candidate& a_candidate) { return (a_candidate.enabled ? 2 : 0) + (a_candidate.alive ? 1 : 0); };
 					if (const auto it = best.find(candidate.base); it == best.end() || score(candidate) > score(it->second)) {
@@ -2095,7 +2117,9 @@ namespace Jump
 				g_pageWhat = std::format("people matching '{}'", args.text);
 			}
 			if (items.empty()) {
-				Print(Npc::NoOneMessage(args.text));
+				const std::vector<std::string> otherNames{ others.begin(), others.end() };
+				const bool                     notUnique = !args.text.empty() && !Npc::Match(otherNames, args.text).indices.empty();
+				Print(notUnique ? Npc::NotUniqueMessage(args.text) : Npc::NoOneMessage(args.text));
 				return;
 			}
 			std::ranges::sort(items, [](const Npc::Candidate& a_lhs, const Npc::Candidate& a_rhs) { return std::tie(a_lhs.name, a_lhs.id) < std::tie(a_rhs.name, a_rhs.id); });
@@ -2116,8 +2140,8 @@ namespace Jump
 			Print("                             any other = its entrance (jumpto :DLC2SolstheimWorld works too)");
 			Print("jumpto <place>               a place by its name: whiterun, winterhold, raven rock, ... or any map marker's name");
 			Print("jumpto places [text]         the built-in places (and map markers matching text)");
-			Print("jumpto <person>              a person by name: lydia, ulfric, teldryn sero (jumpto npc <name> [--N--|nearest] [force])");
-			Print("jumpto npcs [text]           list people (unique NPCs, or those matching text); next / prev for more pages");
+			Print("jumpto <person>              a person by name: lydia, ulfric, teldryn sero (jumpto npc <name> [--N--] [force])");
+			Print("jumpto npcs [text]           list unique NPCs (those matching text); next / prev for more pages");
 			Print("jumpto whereami              your position, cell and worldspace, and the jumpto line back here");
 			Print("jumpto save <name>           remember where you are     jumpto back <name>   go there again");
 			Print("jumpto listjumps [text]      saved jumps (with text in their name)   jumpto showjump <name>   where one is");
@@ -2276,6 +2300,10 @@ namespace Jump
 				case Names::Target::kCell:
 					break;
 				default:
+					if (people && people->notUnique) {
+						Print(Npc::NotUniqueMessage(where));
+						return;
+					}
 					Print(std::format("jumpto: '{}' isn't X,Y, a place or map marker name, and no cell has that form ID or editor ID{}", where,
 						Parse::FormId(where) ? " (an exterior cell's form only exists while it's loaded: use its X,Y)" : ""));
 					return;

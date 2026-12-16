@@ -638,9 +638,7 @@ int main()
 
 		// What the user typed.
 		auto q = Npc::ParseQuery("cicero --2--");
-		Check(q.text == "cicero" && q.number == 2u && !q.nearest && !q.force && !q.formId, "a number selector");
-		q = Npc::ParseQuery("  Bandit nearest ");
-		Check(q.text == "Bandit" && q.nearest && !q.number, "nearest");
+		Check(q.text == "cicero" && q.number == 2u && !q.force && !q.formId, "a number selector");
 		q = Npc::ParseQuery("Teldryn Sero force");
 		Check(q.text == "Teldryn Sero" && q.force, "force");
 		q = Npc::ParseQuery("bandit --12-- force");
@@ -657,8 +655,8 @@ int main()
 		Check(q.formId == 0x000A2C92u && q.force, "a form ID with eight digits");
 		q = Npc::ParseQuery("A2C92");
 		Check(!q.formId && q.text == "A2C92", "fewer than eight digits is a name");
-		q = Npc::ParseQuery("nearest");
-		Check(q.text.empty() && q.nearest, "only a selector leaves no name");
+		q = Npc::ParseQuery("force");
+		Check(q.text.empty() && q.force, "only a selector leaves no name");
 
 		// Paging.
 		Npc::Pager pager;
@@ -685,7 +683,8 @@ int main()
 		line.place = "Dawnstar";
 		Check(Npc::ListLine(3, line) == "  3. Cicero  Dawnstar  240 units  (dead)  (disabled)", "a list line");
 		Check(Npc::ListLine(1, person(1, "Lydia", true, true, true, -1)) == "  1. Lydia", "a plain list line");
-		Check(Npc::ChooseHeader(3, "cicero") == "jumpto: 3 people match 'cicero'; pick one with 'jumpto npc cicero --N--'" && Npc::ChooseHeader(135, "bandit").ends_with("(or 'nearest')"), "the choose header");
+		Check(Npc::ChooseHeader(3, "cicero") == "jumpto: 3 people match 'cicero'; pick one with 'jumpto npc cicero --N--'", "the choose header");
+		Check(Npc::NotUniqueMessage("bandit") == "jumpto: 'bandit' only matches NPCs that aren't flagged unique (like guards and bandits); jumpto goes to unique NPCs", "the not-unique message");
 		Check(Npc::MoreLine(115) == "  ... and 115 more (type more of the name)", "the more line");
 		Check(Npc::NotInWorldMessage("Argis the Bulwark", "disabled") == "jumpto: Argis the Bulwark isn't in the world right now (disabled); 'jumpto npc Argis the Bulwark force' goes to their spot anyway", "the disabled message");
 		Check(Npc::NotHereMessage("Lydia") == "jumpto: Lydia isn't here now; this is where they're placed", "the not-here message");

@@ -167,8 +167,6 @@ namespace Npc
 			}
 			if (const auto number = SelectorNumber(last)) {
 				query.number = number;
-			} else if (Parse::EqualsNoCase(last, "nearest")) {
-				query.nearest = true;
 			} else if (Parse::EqualsNoCase(last, "force")) {
 				query.force = true;
 			} else {
@@ -247,7 +245,7 @@ namespace Npc
 
 	std::string ChooseHeader(std::size_t a_count, std::string_view a_text)
 	{
-		return std::format("jumpto: {} people match '{}'; pick one with 'jumpto npc {} --N--'{}", a_count, a_text, a_text, a_count > kListMax ? " (or 'nearest')" : "");
+		return std::format("jumpto: {} people match '{}'; pick one with 'jumpto npc {} --N--'", a_count, a_text, a_text);
 	}
 
 	std::string MoreLine(std::size_t a_more)
@@ -269,6 +267,11 @@ namespace Npc
 	std::string NotHereMessage(std::string_view a_name)
 	{
 		return std::format("jumpto: {} isn't here now; this is where they're placed", a_name);
+	}
+
+	std::string NotUniqueMessage(std::string_view a_text)
+	{
+		return std::format("jumpto: '{}' only matches NPCs that aren't flagged unique (like guards and bandits); jumpto goes to unique NPCs", a_text);
 	}
 
 	std::string NoOneMessage(std::string_view a_text)
