@@ -10,7 +10,7 @@ coordinates, form ID or editor ID, from anywhere, and land on open ground instea
 ```
 jumpto 5,-3                          exterior cell 5,-3 of the worldspace you're in (Tamriel from an interior)
 jumpto 5,-3:0x3C                     cell 5,-3 of Tamriel, naming it by form ID
-jumpto 12,5:DLC2SolstheimWorld      a cell of another worldspace, by editor ID
+jumpto 12,5:DLC2SolstheimWorld       a cell of another worldspace, by editor ID
 jumpto WhiterunBanneredMare          a cell by editor ID (here an interior)
 jumpto 0x000133C6                    a cell by form ID (here Riverwood's Sleeping Giant Inn)
 jumpto whereami                      where you are, and the jumpto line that brings you back
