@@ -6,6 +6,7 @@
 #include "PlacedActors.h"
 #include "Parse.h"
 #include "Places.h"
+#include "Search.h"
 
 #include <format>
 #include <fstream>
@@ -727,6 +728,300 @@ int main()
 		Check(bad.filesFailed == 1 && bad.placed.empty(), "an unreadable file is counted, not fatal");
 		const auto key = PlacedActors::ParseKey("Skyrim.esm:012EB7");
 		Check(key && key->owner == "Skyrim.esm" && key->local == 0x12EB7 && !PlacedActors::ParseKey("None") && !PlacedActors::ParseKey("Skyrim.esm:") && !PlacedActors::ParseKey(":12"), "skqe's form text");
+	}
+
+
+	// ---------- search (0.5) ----------
+	{
+		using Search::Kind;
+		const auto make = [](Kind a_kind, const char* a_display, const char* a_editorId = "", const char* a_where = "", bool a_searchable = false) {
+			return Search::Make(a_kind, a_display, a_editorId, a_where, a_searchable);
+		};
+		std::vector<Search::Item> world;
+		const auto add = [&](Search::Item a_item) -> std::size_t {
+			world.push_back(std::move(a_item));
+			return world.size() - 1;
+		};
+		const auto iWhiterun = add(make(Kind::kPlace, "Whiterun"));
+		add(make(Kind::kPlace, "Riften"));
+		const auto iRavenRock = add(make(Kind::kPlace, "Raven Rock"));
+		const auto iShors = add(make(Kind::kPlace, "Shor's Stone"));
+		const auto iIvarstead = add(make(Kind::kPlace, "Ivarstead"));
+		const auto iMyHouse = add(make(Kind::kJump, "My House"));
+		const auto iMzulftMarker = add(make(Kind::kMarker, "Mzulft", "", "Skyrim"));
+		const auto iBleakMarker = add(make(Kind::kMarker, "Bleak Falls Barrow", "", "Skyrim"));
+		const auto iNetch = add(make(Kind::kInterior, "The Retching Netch", "DLC2RRTheRetchingNetch", "Raven Rock", true));
+		const auto iBeeBarb = add(make(Kind::kInterior, "The Bee and Barb", "RiftenBeeandBarb", "Riften", true));
+		const auto iVilemyr = add(make(Kind::kInterior, "Vilemyr Inn", "IvarsteadVilemyrInn", "Ivarstead", true));
+		const auto iHaelga = add(make(Kind::kInterior, "Haelga's Bunkhouse", "RiftenHaelgasBunkhouse", "Riften", true));
+		const auto iMzulftInterior = add(make(Kind::kInterior, "Mzulft", "DweMzulftExterior", "", true));
+		const auto iHall1 = add(make(Kind::kInterior, "Hall of the Dead", "WhiterunHallofTheDead", "Whiterun", true));
+		const auto iHall2 = add(make(Kind::kInterior, "Hall of the Dead", "RiftenHallofTheDead", "Riften", true));
+		const auto iBarracks = add(make(Kind::kInterior, "Whiterun Barracks", "WhiterunBarracks", "Whiterun", true));
+		auto       test1 = make(Kind::kInterior, "Quick Test Cell", "DLC1DBTest");
+		test1.hidden = true;
+		auto test2 = make(Kind::kInterior, "Creation Club Cell", "ccPlaceholder01Interior01");
+		test2.hidden = true;
+		add(test1);
+		add(test2);
+		const auto iDinya = add(make(Kind::kPerson, "Dinya Balu", "", "Temple of Mara", true));
+		const auto iLydia = add(make(Kind::kPerson, "Lydia", "", "Breezehome", true));
+		add(make(Kind::kPerson, "Lydian Strongarm", "", "Whiterun", true));
+		const auto iSolstheim = add(make(Kind::kWorld, "Solstheim", "DLC2SolstheimWorld"));
+		add(make(Kind::kWorld, "Skyrim", "Tamriel"));
+		const std::span<const Search::Item> all{ world };
+		const auto has = [](const Search::Result& a_result, std::size_t a_index) { return std::ranges::find(a_result.hits, a_index) != a_result.hits.end(); };
+		const auto byPattern = [&](std::string_view a_text, unsigned a_kinds = Search::kAllKinds) { return Search::ByPattern(all, Search::MakePattern(a_text), a_kinds); };
+
+		// Normalizing: & is "and", a leading "the" is optional.
+		Check(Names::Normalize("Bee & Barb") == "beeandbarb" && Names::Normalize("The Bee and Barb") == "thebeeandbarb", "& reads as and");
+		Check(Search::KeyNoThe("The Bee & Barb") == "beeandbarb" && Search::KeyNoThe("the retching netch") == "retchingnetch", "KeyNoThe drops the leading the");
+		Check(Search::KeyNoThe("Theatre") == "theatre" && Search::KeyNoThe("The") == "the" && Search::KeyNoThe("Thelma") == "thelma", "a word that only starts with the keeps it");
+		Check(Search::KeyNoThe("Hall of the Dead") == "hallofthedead", "the inside a name stays");
+
+		// Splitting editor IDs into words.
+		Check(Search::IdWords("IvarsteadVilemyrInn") == std::vector<std::string>{ "ivarstead", "vilemyr", "inn" }, "an editor ID in camel case");
+		Check(Search::IdWords("DLC2RRTheRetchingNetch") == std::vector<std::string>{ "dlc", "2", "rr", "the", "retching", "netch" }, "an editor ID with an acronym and a digit");
+		Check(Search::IdWords("WhiterunHallofTheDead") == std::vector<std::string>{ "whiterun", "hallof", "the", "dead" }, "lower case words stay joined");
+		Check(Search::IdWords("Riverwood_Sleeping-Giant Inn") == std::vector<std::string>{ "riverwood", "sleeping", "giant", "inn" }, "separators split");
+		Check(Search::IdWords("").empty(), "no editor ID, no words");
+
+		// Wildcard matching.
+		Check(Search::WildMatch("dinya*", "dinyabalu") && Search::WildMatch("*balu", "dinyabalu") && Search::WildMatch("*nya*", "dinyabalu") && Search::WildMatch("d?nya*", "dinyabalu"), "star and question mark");
+		Check(!Search::WildMatch("dinya", "dinyabalu") && !Search::WildMatch("dinya?", "dinyabalu") && !Search::WildMatch("balu*", "dinyabalu"), "the whole name must match");
+		Check(Search::WildMatch("*", "x") && Search::WildMatch("*", "") && !Search::WildMatch("?", "") && Search::WildMatch("?", "x") && !Search::WildMatch("?", "xy"), "lone wildcards");
+		Check(Search::WildMatch("a*b*c", "aXXbYYc") && !Search::WildMatch("a*b*c", "aXXbYY") && Search::WildMatch("a**b", "ab"), "several stars");
+		Check(Search::WildMatch("n?lmaer", "n\xC3\xA9lmaer") && !Search::WildMatch("n??lmaer", "n\xC3\xA9lmaer"), "a question mark is one character, not one byte");
+		Check(Search::HasWildcard("a*") && Search::HasWildcard("?a") && !Search::HasWildcard("whiterun"), "wildcards are noticed");
+		const std::string many(200, 'a');
+		const auto        started = std::chrono::steady_clock::now();
+		bool              slow = false;
+		for (int i = 0; i < 2000; ++i) {
+			slow |= Search::WildMatch("*a*a*a*a*a*a*a*a*b", many);
+		}
+		const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+		Check(!slow && elapsed < 2000.0, std::format("a pathological pattern is not exponential ({:.0f} ms for 2000 matches)", elapsed));
+		Check(Search::MakePattern("*a*a*a*a*").text == "*a*a*a*a*" && Search::MakePattern("a***b").text == "a*b" && Search::MakePattern(std::string(500, '?')).text.size() == 128, "a pattern is tidied and capped");
+
+		// Test cells, judged by their names (checked against every interior of the base game).
+		{
+			using Pair = std::pair<const char*, const char*>;
+			for (const auto& [name, id] : { Pair{ "Apocrypha", "DLC2POIBookLevel03" }, Pair{ "Azura's Star Interior", "AzurasStarInterior01" }, Pair{ "Bromjunaar Sanctuary", "LabyrinthianPriestSanctuary" },
+					 Pair{ "Cave", "DLC1zSoulCairn01" }, Pair{ "Dark Chasm", "SoulCairnZcell01" }, Pair{ "Shalidor's Maze", "LabyrinthianMaze" }, Pair{ "Obscured Passage", "CidhnaMine03" },
+					 Pair{ "Dreamworld", "vampireDreamworld01" }, Pair{ "Warehouse", "WindhelmWarehouse" }, Pair{ "Riften Warehouse", "RiftenWarehouse" }, Pair{ "Pelagius Wing", "OLDBluePalaceWing01" },
+					 Pair{ "The Retching Netch", "DLC2RRTheRetchingNetch" }, Pair{ "Some Mod's House", "" } }) {
+				Check(!Search::IsTestCell(name, id), std::format("'{}' ({}) is a real place", name, id));
+			}
+			for (const auto& [name, id] : { Pair{ "Quick Test Cell", "VampireDungeon01" }, Pair{ "Creation Club Cell", "ccPlaceholder04Interior01" }, Pair{ "Bleak Falls Barrow", "E3demoBleakFallsBarrow" },
+					 Pair{ "holding cell", "Elsweyr" }, Pair{ "", "WICourierCell" }, Pair{ "Swindler's Den", "TestBrieDLC" }, Pair{ "Swindler's Den", "TESTRyanJDLC" }, Pair{ "Magic Visuals Test Hall", "XTestGrantInt" },
+					 Pair{ "Its baaaaaack", "testFalmer" }, Pair{ "Hoarfrost Grotto", "HoarfrostGrottoOLD" }, Pair{ "Warehouse Traps", "WarehouseTraps" }, Pair{ "DLC2 WarehouseSpiders", "DLC2WarehouseSpiders" },
+					 Pair{ "Warehouse Bookshelves", "WEMerchantChests" }, Pair{ "Main Menu Cell", "MainMenuCell" } }) {
+				Check(Search::IsTestCell(name, id), std::format("'{}' ({}) is a test cell", name, id));
+			}
+		}
+
+		// How many letters a pattern has.
+		Check(Search::LiteralCount("*") == 0 && Search::LiteralCount("?") == 0 && Search::LiteralCount("*a*") == 1 && Search::LiteralCount("*ab*") == 2 && Search::LiteralCount("d?*") == 1 && Search::LiteralCount("*Bee & Barb*") == 10,
+			"letters of a pattern");
+
+		// The inputs of the user's log, one by one.
+		{
+			const auto r = byPattern("*retching*");
+			Check(r.hits == std::vector<std::size_t>{ iNetch }, "*retching* finds the Retching Netch");
+			Check(byPattern("retching*").hits == std::vector<std::size_t>{ iNetch }, "retching* finds it, though its name starts with The");
+			Check(byPattern("the*netch").hits == std::vector<std::size_t>{ iNetch } && byPattern("*netch").hits == std::vector<std::size_t>{ iNetch }, "the*netch and *netch");
+			Check(byPattern("*RETCHING NETCH*").hits == std::vector<std::size_t>{ iNetch }, "case and spaces are ignored");
+			const auto dinya = byPattern("dinya*");
+			Check(dinya.hits == std::vector<std::size_t>{ iDinya }, "dinya* matches Dinya Balu");
+			Check(byPattern("*balu").hits == std::vector<std::size_t>{ iDinya } && byPattern("din?a*").hits == std::vector<std::size_t>{ iDinya }, "*balu and din?a*");
+			Check(byPattern("*bee & barb*").hits == std::vector<std::size_t>{ iBeeBarb } && byPattern("*beeandbarb*").hits == std::vector<std::size_t>{ iBeeBarb }, "the Bee and Barb by & or and");
+			Check(byPattern(".*beebarb.*").hits.empty() && byPattern("*beebarb*").hits.empty(), "a regular expression finds nothing, and beebarb is not in any name");
+			Check(Search::LooksLikeRegex(".*beebarb.*") && Search::LooksLikeRegex("^whiterun$") && Search::LooksLikeRegex("(a|b)") && !Search::LooksLikeRegex("*beebarb*") && !Search::LooksLikeRegex("Shor's Stone") && !Search::LooksLikeRegex("St. Jiub"),
+				"regex characters are noticed");
+			Check(Search::StarSuggestion(".*beebarb.*") == "*beebarb*" && Search::StarSuggestion("^whiterun$") == "*whiterun*" && Search::StarSuggestion("a.+b") == "a*b" && Search::StarSuggestion("^$").empty(), "the suggestion in stars");
+			Check(Search::RegexHint(".*beebarb.*") == "jumpto: jumpto doesn't read regular expressions: * stands for any text and ? for exactly one character, so try jumpto *beebarb*", "the regex hint");
+		}
+
+		// Apostrophes and hyphens.
+		Check(byPattern("haelgas*").hits == std::vector<std::size_t>{ iHaelga } && byPattern("*haelga's*").hits == std::vector<std::size_t>{ iHaelga }, "Haelga's Bunkhouse with and without the apostrophe");
+		Check(byPattern("shor*").hits == std::vector<std::size_t>{ iShors } && byPattern("shor's st*").hits == std::vector<std::size_t>{ iShors } && byPattern("*shors stone").hits == std::vector<std::size_t>{ iShors }, "Shor's Stone");
+		Check(byPattern("shors?stone").hits.empty() && byPattern("shor?*").hits == std::vector<std::size_t>{ iShors }, "spaces are gone, so ? has nothing to match between the words");
+		Check(Search::ByExactName(all, "haelga's bunkhouse", Kind::kInterior) == std::vector<std::size_t>{ iHaelga } && Search::ByExactName(all, "HAELGAS BUNKHOUSE", Kind::kInterior).size() == 1, "an exact name with an apostrophe");
+
+		// Exact interior names: the leading "the" is optional on both sides, several are all returned.
+		for (const auto text : { "The Retching Netch"sv, "the retching netch"sv, "retching netch"sv, "Retching-Netch"sv, "RETCHINGNETCH"sv }) {
+			Check(Search::ByExactName(all, text, Kind::kInterior) == std::vector<std::size_t>{ iNetch }, std::format("exact interior name '{}'", text));
+		}
+		Check(Search::ByExactName(all, "bee and barb", Kind::kInterior) == std::vector<std::size_t>{ iBeeBarb } && Search::ByExactName(all, "bee & barb", Kind::kInterior) == std::vector<std::size_t>{ iBeeBarb } &&
+		          Search::ByExactName(all, "the bee & barb", Kind::kInterior) == std::vector<std::size_t>{ iBeeBarb },
+			"bee and barb, bee & barb");
+		Check(Search::ByExactName(all, "Hall of the Dead", Kind::kInterior).size() == 2 && Search::ByExactName(all, "hall of dead", Kind::kInterior).empty(), "interiors with one name are all returned");
+		Check(Search::ByExactName(all, "quick test cell", Kind::kInterior).empty() && Search::ByExactName(all, "retching", Kind::kInterior).empty(), "a test cell is not an exact name; a part of a name is not either");
+		Check(Search::ByExactName(all, "retching netch", Kind::kMarker).empty(), "the kind counts");
+
+		// Words in any order, over the display name, the editor ID and the location.
+		{
+			const auto ivarstead = Search::ByWords(all, "ivarstead inn");
+			Check(ivarstead.hits == std::vector<std::size_t>{ iVilemyr }, "ivarstead inn finds the Vilemyr Inn by its editor ID and location");
+			Check(Search::ByWords(all, "inn ivarstead").hits == std::vector<std::size_t>{ iVilemyr }, "in any order");
+			Check(Search::ByWords(all, "riften bee").hits == std::vector<std::size_t>{ iBeeBarb }, "riften bee: a word of the location and a word of the name");
+			Check(Search::ByWords(all, "retching").hits == std::vector<std::size_t>{ iNetch }, "retching");
+			Check(Search::ByWords(all, "the retching netch").hits == std::vector<std::size_t>{ iNetch } && Search::ByWords(all, "retching the").hits == std::vector<std::size_t>{ iNetch }, "the is not required");
+			Check(Search::ByWords(all, "dinya temple").hits == std::vector<std::size_t>{ iDinya }, "a person by the place they are in");
+			Check(Search::ByWords(all, "vilemyr inn").hits == std::vector<std::size_t>{ iVilemyr }, "the display name");
+			Check(Search::ByWords(all, "raven inn").hits.empty(), "every word must be there");
+			Check(Search::ByWords(all, "unkn").hits.empty() && Search::ByWords(all, "").hits.empty(), "nothing typed, nothing found");
+			Check(Search::ByWords(all, "test cell").hits.empty() && Search::ByWords(all, "test cell").hidden == 1, "a test cell is counted, not listed");
+			const auto netch = Search::ByWords(all, "netch");
+			Check(has(netch, iNetch), "a word inside the display name");
+			const auto lydia = Search::ByWords(all, "lyd");
+			Check(lydia.hits.size() == 2, "a word inside a longer one (a prefix too)");
+		}
+
+		// Ranking: exact, starts with, whole word, contains; then the kind; then the name.
+		{
+			const auto r = Search::ByWords(all, "whiterun");
+			Check(r.hits.size() >= 3 && r.hits[0] == iWhiterun, "the place named Whiterun comes before cells in Whiterun");
+			const auto stead = byPattern("*stead*");
+			Check(stead.hits == std::vector<std::size_t>{ iIvarstead, iVilemyr }, "by kind after quality: the place, then the interior whose editor ID has it");
+			const auto hall = byPattern("hall*");
+			Check(hall.hits == std::vector<std::size_t>{ iHall1, iHall2 }, "the same name twice: both, in the order of the index");
+			const auto starts = byPattern("*whiterun*");
+			Check(starts.hits.front() == iWhiterun, "an exact name comes first");
+			Check(starts.hits.size() == 3 && has(starts, iBarracks) && has(starts, iHall1), "names and editor IDs that start with it follow");
+			const auto mz = byPattern("mzulft*");
+			Check(mz.hits == std::vector<std::size_t>{ iMzulftMarker, iMzulftInterior }, "a marker comes before an interior of the same name");
+		}
+
+		// Kinds and test cells.
+		{
+			const auto onlyPeople = byPattern("*a*", Search::Bit(Kind::kPerson));
+			Check(std::ranges::all_of(onlyPeople.hits, [&](std::size_t a_i) { return world[a_i].kind == Kind::kPerson; }) && has(onlyPeople, iDinya) && has(onlyPeople, iLydia), "only the kinds asked for");
+			const auto cells = byPattern("*cell*");
+			Check(cells.hits.empty() && cells.hidden == 2, "*cell* matches only the two test cells, which are counted, not listed");
+			Check(byPattern("quick*").hidden == 1 && byPattern("*DLC1DBTest*").hidden == 1, "a test cell matches by name and by editor ID");
+			Check(byPattern("*solstheim*").hits == std::vector<std::size_t>{ iSolstheim } && byPattern("dlc2sol*").hits == std::vector<std::size_t>{ iSolstheim }, "worldspaces by display name and editor ID");
+			Check(byPattern("*raven*").hits.front() == iRavenRock, "a place first");
+			Check(Search::ByPattern(all, Search::MakePattern("*my*house*")).hits == std::vector<std::size_t>{ iMyHouse }, "saved jumps");
+		}
+
+		// Close spellings.
+		{
+			const auto mz = Search::ByCloseSpelling(all, "mnzulft");
+			Check(mz.hits == std::vector<std::size_t>{ iMzulftMarker, iMzulftInterior }, "mnzulft is Mzulft, the marker first");
+			Check(Search::ByCloseSpelling(all, "retchin netch").hits == std::vector<std::size_t>{ iNetch }, "a letter missing in a two-word name");
+			Check(Search::ByCloseSpelling(all, "whiterunn").hits.front() == iWhiterun && Search::ByCloseSpelling(all, "whiturun").hits.front() == iWhiterun, "one and two edits");
+			Check(Search::ByCloseSpelling(all, "whitarunnn").hits.empty(), "three edits are too many");
+			Check(Search::ByCloseSpelling(all, "lydai").hits.front() == iLydia, "two letters swapped are one edit");
+			Check(Search::ByCloseSpelling(all, "xyz").hits.empty() && Search::ByCloseSpelling(all, "lyd").hits.empty(), "below 4 letters nothing is guessed");
+			Check(Search::ByCloseSpelling(all, "quick tset cell").hits.empty() && Search::ByCloseSpelling(all, "quick tset cell").hidden == 0, "test cells are never suggested");
+			Check(Search::ByCloseSpelling(all, "bleak fals barrow").hits == std::vector<std::size_t>{ iBleakMarker }, "a typo in the middle");
+			Check(Search::ByCloseSpelling(all, "mzulft").hits.empty(), "the exact spelling is not a typo");
+		}
+		{
+			// A misspelt whole name ranks before a misspelt word of a longer name; the right spelling is never a typo.
+			std::vector<Search::Item> mz{ make(Kind::kInterior, "Mzulft Aedrome", "MzulftAedrome", "Mzulft", true), make(Kind::kInterior, "Dwarven Storeroom", "MzulftStoreroom", "Mzulft", true),
+				make(Kind::kMarker, "Mzulft", "", "Skyrim"), make(Kind::kInterior, "Mzulft", "MzulftExterior", "Eastmarch", true) };
+			const auto close = Search::ByCloseSpelling(mz, "mnzulft");
+			Check(close.hits == std::vector<std::size_t>{ 2, 3, 1, 0 }, "whole names first (marker before interior), then the longer names");
+			Check(Search::ByCloseSpelling(mz, "mzulft").hits.empty(), "a word typed right is not a typo");
+			Check(Search::ByCloseSpelling(mz, "mzulfts").hits == std::vector<std::size_t>{ 2, 3, 1, 0 }, "a letter too many");
+		}
+		Check(Search::EditDistance("kitten", "sitting", 5) == 3 && Search::EditDistance("abc", "abc", 2) == 0 && Search::EditDistance("ab", "ba", 2) == 1 && Search::EditDistance("abcdef", "uvwxyz", 2) == 3 && Search::EditDistance("a", "abcdef", 2) == 3,
+			"edit distance, with the bound");
+		Check(Search::Tolerance(3) == 0 && Search::Tolerance(4) == 1 && Search::Tolerance(5) == 1 && Search::Tolerance(6) == 2 && Search::Tolerance(30) == 2, "how far a spelling may be off");
+
+		// Merging duplicates.
+		{
+			std::vector<Search::Item> items;
+			auto                      place = make(Kind::kPlace, "Riften");
+			place.mergeKey = "k:riften";
+			auto marker = make(Kind::kMarker, "Riften", "", "Skyrim");
+			marker.mergeKey = "k:riften";
+			auto cell = make(Kind::kInterior, "Riften", "RiftenInterior");
+			cell.mergeKey = "c:1";
+			auto marker2 = make(Kind::kMarker, "Mzulft", "", "Skyrim");
+			marker2.mergeKey = "m:mzulft:3C";
+			auto marker3 = marker2;
+			items = { place, marker, cell, marker2, marker3, make(Kind::kPerson, "Cicero") };
+			Search::Merge(items);
+			Check(items.size() == 4 && items[0].kind == Kind::kPlace && items[1].kind == Kind::kInterior && items[2].display == "Mzulft" && items[3].display == "Cicero",
+				"a place and its own marker are one; a marker and an interior of one name stay; items without a key stay");
+		}
+
+		// Texts.
+		{
+			auto netch = world[iNetch];
+			Check(Search::ListLine(3, netch) == "  3. The Retching Netch  (interior, Raven Rock)", "an interior line");
+			Check(Search::ListLine(4, world[iDinya]) == "  4. Dinya Balu  (person, Temple of Mara)", "a person line");
+			Check(Search::ListLine(1, world[iMzulftMarker]) == "  1. Mzulft  (map marker, Skyrim)", "a marker line");
+			Check(Search::ListLine(2, world[iWhiterun]) == "  2. Whiterun  (place)" && Search::ListLine(5, world[iMyHouse]) == "  5. My House  (your jump)" && Search::ListLine(6, world[iSolstheim]) == "  6. Solstheim  (worldspace)",
+				"place, jump and worldspace lines");
+			auto mine = world[iWhiterun];
+			mine.mine = true;
+			Check(Search::ListLine(1, mine) == "  1. Whiterun  (place, yours)", "your own spot for a place");
+			auto gone = world[iDinya];
+			gone.disabled = true;
+			gone.dead = true;
+			Check(Search::ListLine(1, gone) == "  1. Dinya Balu  (person, Temple of Mara)  (dead)  (disabled)", "dead and disabled people are marked");
+			auto nameless = make(Kind::kInterior, "", "WarehouseMapMarkers");
+			Check(Search::ListLine(1, nameless) == "  1. WarehouseMapMarkers  (interior)", "no display name: the editor ID");
+			Check(Search::ListHeader("3 matches for '*netch*'", 0, 1) == "jumpto: 3 matches for '*netch*'; pick one with 'jumpto --N--'", "the header");
+			Check(Search::ListHeader("45 matches for '*a*'", 1, 3) == "jumpto: 45 matches for '*a*', page 2 of 3; pick one with 'jumpto --N--', 'jumpto next' and 'jumpto prev' turn the pages", "the header of a long list");
+			Check(Search::HiddenLine(1) == "  1 test cell not shown" && Search::HiddenLine(26) == "  26 test cells not shown", "the hidden line");
+			Check(Search::TooShortMessage("*") == "jumpto: '*' is too short to search; give at least 2 letters of the name, like jumpto *netch*", "too short");
+			Check(Search::NoMatchMessage("zzz", 0).find("jumpto *zzz*") != std::string::npos && Search::NoMatchMessage("zzz", 3).find("3 test cells not shown") != std::string::npos, "nothing matches: it mentions the stars");
+			Check(Search::ListHeader(Search::DidYouMeanTitle("mnzulft"), 0, 1) == "jumpto: nothing is called 'mnzulft'. Did you mean one of these; pick one with 'jumpto --N--'", "did you mean");
+			Check(Search::PatternNoMatchMessage(".*beebarb.*", 0) == "jumpto: nothing matches '.*beebarb.*'" && Search::PatternNoMatchMessage("*cell*", 2).find("2 test cells not shown") != std::string::npos, "a pattern that matches nothing");
+			Check(Search::NumberRangeMessage(7, 5) == "jumpto: there is no number 7; the list has 5", "a number out of range");
+		}
+
+		// The list: paging, picking by number.
+		{
+			std::vector<Search::Item> items;
+			for (int i = 0; i < 45; ++i) {
+				items.push_back(make(Kind::kPerson, std::format("Guard {}", i).c_str(), "", "Whiterun"));
+				items.back().id = static_cast<std::uint32_t>(100 + i);
+			}
+			Search::List list;
+			Check(!list.Open() && list.At(1) == nullptr, "no list yet");
+			list.Set("*guard*", "45 matches for '*guard*'", items, 3);
+			Check(list.Open() && list.Pages() == 3 && list.Key() == "*guard*", "a list of 45 has 3 pages");
+			auto lines = list.Lines();
+			Check(lines.size() == 1 + 20 + 1 && lines[1] == "  1. Guard 0  (person, Whiterun)" && lines[20] == "  20. Guard 19  (person, Whiterun)" && lines.back() == "  3 test cells not shown", "page one: header, 20 lines, hidden line");
+			list.Next();
+			lines = list.Lines();
+			Check(lines[1] == "  21. Guard 20  (person, Whiterun)" && lines.size() == 22, "numbers continue on the next page");
+			list.Next();
+			list.Next();
+			lines = list.Lines();
+			Check(list.Page() == 2 && lines.size() == 1 + 5 + 1 && lines[1] == "  41. Guard 40  (person, Whiterun)", "the last page is short; next stays on it");
+			list.Prev();
+			list.Prev();
+			list.Prev();
+			Check(list.Page() == 0, "prev stops at the first page");
+			Check(list.At(1)->id == 100 && list.At(45)->id == 144 && list.At(46) == nullptr && list.At(0) == nullptr, "numbers pick from the whole list, not the page");
+			list.Clear();
+			Check(!list.Open() && list.Lines().size() == 1, "a cleared list");
+		}
+
+		// The order jumpto reads a name in.
+		{
+			std::string order;
+			const auto  step = [&](const char* a_name, bool a_result) { return std::function<bool()>{ [&order, a_name, a_result] { order += a_name; return a_result; } }; };
+			const auto  decide = [&](bool a_override, bool a_saved, bool a_place, bool a_cell, bool a_marker, bool a_interior, bool a_person, bool a_world) {
+                order.clear();
+                return Names::Decide(false, step("o", a_override), step("s", a_saved), step("p", a_place), step("c", a_cell), step("m", a_marker), step("i", a_interior), step("n", a_person), step("w", a_world));
+			};
+			Check(decide(true, true, true, true, true, true, true, true) == Names::Target::kOverride && order == "o", "your own spot for a place first");
+			Check(decide(false, true, true, true, true, true, true, true) == Names::Target::kSaved && order == "os", "then any saved jump, before the built-in places");
+			Check(decide(false, false, false, false, false, true, true, true) == Names::Target::kInterior && order == "ospcmi", "an interior's display name after the cell, marker and place");
+			Check(decide(false, false, false, false, true, true, true, true) == Names::Target::kMarker && order == "ospcm", "a marker before an interior of the same name");
+			Check(decide(false, false, false, false, false, false, true, true) == Names::Target::kPerson && order == "ospcmin", "then a person");
+			Check(decide(false, false, false, false, false, false, false, true) == Names::Target::kWorld && order == "ospcminw", "then a worldspace");
+			Check(decide(false, false, false, false, false, false, false, false) == Names::Target::kNothing, "nothing");
+			Check(Names::Decide(true, step("o", true), step("s", true), step("p", true), step("c", true), step("m", true), step("i", true), step("n", true), step("w", true)) == Names::Target::kCoordinates, "X,Y wins");
+		}
 	}
 
 	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);

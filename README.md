@@ -14,6 +14,9 @@ jumpto 12,5:DLC2SolstheimWorld       a cell of another worldspace, by editor ID
 jumpto whiterun                       a place by its name (also winterhold, raven rock, ... or any map marker's name)
 jumpto places [text]                 the built-in places, and map markers matching text
 jumpto lydia                         a person by name (also: jumpto npc teldryn sero, jumpto npc cicero --2--, jumpto npcs guard)
+jumpto the retching netch            an interior by its displayed name (also: jumpto bee and barb)
+jumpto *retching*                    SEARCH (0.5): * is any text, ? one character; one match goes, several give a numbered list
+jumpto --3--                         number 3 of the last list (jumpto next | prev for its pages)
 jumpto reset <place> | reset all     your own spot for a place gone, the default is back
 jumpto DLC2SolstheimWorld            a worldspace alone: Raven Rock (Tamriel: Whiterun's gate, a city: inside its gate)
 jumpto WhiterunBanneredMare          a cell by editor ID (here an interior)
@@ -37,6 +40,37 @@ whereami: 22592, -10176, -3601
   world 0000003C Tamriel
   jumpto 5,-3:0000003C
 ```
+
+## Searching
+
+*New in 0.5 and not tried in game yet.* You don't have to remember a whole name or where it is:
+
+```
+jumpto *retching*          The Retching Netch (an interior in Raven Rock)
+jumpto dinya*              Dinya Balu
+jumpto ivarstead inn       the Vilemyr Inn: names that have every word you typed, in any order
+jumpto mnzulft             not found, so: "did you mean" Mzulft (close spellings, never an automatic jump)
+```
+
+- `*` is any text (also none), `?` is exactly one character, and the whole name must match: `dinya*` starts with,
+  `*balu` ends with, `*retching*` contains. Case, spaces, hyphens and apostrophes are ignored, `&` is "and", and a
+  leading "The" is optional. At least 2 letters besides the wildcards.
+- **What is searched:** places and your own spots for them; your other saved jumps; map markers; interior cells (the
+  displayed name **and** the editor ID, read live, so mods and translations work); unique NPCs; worldspaces.
+  Exterior cells are not searched by name: the game only has them in memory while they are loaded.
+- **One match: you go there. Several: a numbered list**, 20 per page, best match first, each line with its kind and,
+  for an interior, where it is (`  1. The Retching Netch  (interior, Raven Rock)`). `jumpto --3--` picks number 3 of the
+  last list, whatever kind it was (also `npc` and `npcs` lists), `jumpto <same text> --3--` works too, and `jumpto next` /
+  `jumpto prev` turn the pages.
+- **Exact names are tried first, as before** (X,Y; your own spot for a place; any saved jump by its exact name;
+  a built-in place; a cell by ID or editor ID; a map marker; **an interior by its displayed name**; a person; a worldspace).
+  If nothing matches, every typed word must appear in a name, an editor ID or a location (`ivarstead inn`), then close
+  spellings are offered, then you get an error that mentions `jumpto *text*`. Regular expressions are not supported; typing
+  one (`.*beebarb.*`) gets a hint about `*` and `?`.
+- **Test cells** (judged by their names: "Quick Test Cell", "Creation Club Cell", holding cells, cells without a name) are
+  left out of searches and lists, counted on a last line (`  3 test cells not shown`); they still work by editor ID.
+- Patterns also work in `jumpto npc <pattern>` and `jumpto npcs <pattern>` (people only), `jumpto places <pattern>` and
+  `jumpto listjumps <pattern>`.
 
 ## Syntax
 
@@ -78,8 +112,9 @@ case, spaces, hyphens and apostrophes.
   games work. Its fast travel target is used, or the marker itself (with the open-spot check) if it has none.
   With several markers of one name: the one in your worldspace, else Tamriel, else the lowest form ID; the
   others are listed.
-- **Order for `jumpto <text>`:** X,Y; your own spot for a place; a built-in place; a cell by form ID or editor
-  ID; a map marker by name; a worldspace alone. A place therefore wins over a cell with the same editor ID
+- **Order for `jumpto <text>`:** X,Y; your own spot for a place; one of your saved jumps by its exact name; a built-in
+  place; a cell by form ID or editor ID; a map marker by name; an interior by its displayed name; a person; a worldspace
+  alone; then the search (see Searching). A place therefore wins over a cell with the same editor ID
   (vanilla has three: `Riverwood`, `Whiterun`, `Kynesgrove`); the form ID still reaches the cell.
 - **Your own spot:** `jumpto save whiterun` stores your own Whiterun as a normal saved jump; `jumpto whiterun` and
   `jumpto back whiterun` then use it (`jumpto: using your own 'whiterun'`). An older saved jump that already has
@@ -116,9 +151,9 @@ person is never moved, enabled or changed.
   holding cell: no jump, unless you add `force`.
 - **Unique NPCs only:** the NPC record must have the unique flag, so guards, bandits and the like are left out. A few
   named characters don't have it in the game's own data (Illia, for one), so they can't be found by name either.
-- **`jumpto npcs [text]`** lists them (those matching the text), 20 per page, `next` / `prev`.
-- **Order for `jumpto <text>`:** X,Y; your own spot for a place; a built-in place; a cell; a map marker; a
-  person; a worldspace alone.
+- **`jumpto npcs [text]`** lists them (those matching the text, which may have `*` and `?`), 20 per page, `jumpto next` /
+  `jumpto prev`; since 0.5 the lists are the shared list of Searching (`jumpto --3--` picks).
+- **Order for `jumpto <text>`:** see Searching and Places by name above.
 
 People are new in 0.4 and have been tried in game on 1.7.104. The reading of the plugins was checked against a
 database of the five base plugins: all 12,850 placed actors, with positions, flags and cells, agree.
@@ -197,7 +232,7 @@ The console shows where you landed and how far from the cell's center. The same 
 - [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
 
 Version 0.4 has been tried in game on Skyrim 1.7.104: jumps to another worldspace not yet visited in the session
-(Raven Rock), cities and towns by name, map markers, and people by name. On 1.6.1170 the game code it uses was
+(Raven Rock), cities and towns by name, map markers, and people by name. **Search (0.5) has not been tried in game yet.** On 1.6.1170 the game code it uses was
 checked (the same Address Library IDs and code), but only version 0.1 has been played there. Not tried in game
 yet: the open cities handling (neither open cities mod has been tested), the way back after a failed jump, and the
 open sea landing. The DLL also targets other SE and AE versions, untested; where the direct method isn't available

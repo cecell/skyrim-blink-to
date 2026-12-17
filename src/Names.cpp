@@ -52,7 +52,9 @@ namespace Names
 				i += 2;
 				continue;
 			}
-			if (!Skipped(c)) {
+			if (c == '&') {
+				out += "and";  // "Bee & Barb" and "Bee and Barb" are the same name
+			} else if (!Skipped(c)) {
 				out.push_back(static_cast<char>(std::tolower(c)));
 			}
 		}
@@ -114,11 +116,21 @@ namespace Names
 		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_person,
 		const std::function<bool()>& a_world)
 	{
+		return Decide(a_coordinates, a_override, [] { return false; }, a_defaultPlace, a_cell, a_marker, [] { return false; }, a_person, a_world);
+	}
+
+	Target Decide(bool a_coordinates, const std::function<bool()>& a_override, const std::function<bool()>& a_saved, const std::function<bool()>& a_defaultPlace,
+		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_interior, const std::function<bool()>& a_person,
+		const std::function<bool()>& a_world)
+	{
 		if (a_coordinates) {
 			return Target::kCoordinates;
 		}
 		if (a_override()) {
 			return Target::kOverride;
+		}
+		if (a_saved()) {
+			return Target::kSaved;
 		}
 		if (a_defaultPlace()) {
 			return Target::kDefault;
@@ -128,6 +140,9 @@ namespace Names
 		}
 		if (a_marker()) {
 			return Target::kMarker;
+		}
+		if (a_interior()) {
+			return Target::kInterior;
 		}
 		if (a_person()) {
 			return Target::kPerson;

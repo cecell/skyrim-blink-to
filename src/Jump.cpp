@@ -6,6 +6,7 @@
 #include "Parse.h"
 #include "PlacedActors.h"
 #include "Places.h"
+#include "Search.h"
 
 #include <chrono>
 #include <mutex>
@@ -1063,13 +1064,33 @@ namespace Jump
 			return std::format("{},{} {}", a_place.cellX, a_place.cellY, a_place.world.editorId.empty() ? a_place.world.plugin : a_place.world.editorId);
 		}
 
+		// The saved names containing the text, or (with * or ?) matching the pattern, sorted ignoring case.
+		std::vector<std::string> SavedMatching(const Places::Store& a_store, std::string_view a_search)
+		{
+			if (!Search::HasWildcard(a_search)) {
+				return a_store.Find(a_search);
+			}
+			const auto               pattern = Search::MakePattern(a_search);
+			std::vector<std::string> names;
+			for (const auto& name : a_store.Find("")) {
+				if (Search::WildMatch(pattern.text, Names::Normalize(name)) || Search::WildMatch(pattern.text, Search::KeyNoThe(name))) {
+					names.push_back(name);
+				}
+			}
+			return names;
+		}
+
 		void ListJumps(std::string_view a_search)
 		{
 			auto* store = Saved();
 			if (!store) {
 				return;
 			}
-			const auto names = store->Find(a_search);
+			if (Search::HasWildcard(a_search) && Search::LiteralCount(a_search) < 2) {
+				Print(Search::TooShortMessage(Trim(a_search)));
+				return;
+			}
+			const auto names = SavedMatching(*store, a_search);
 			if (names.empty()) {
 				Print(a_search.empty() ? "jumpto: no saved jumps yet (jumpto save <name>)" : std::format("jumpto: no saved jump has '{}' in its name", a_search));
 			} else {
@@ -1673,16 +1694,6 @@ namespace Jump
 			std::string        place;
 		};
 
-		struct LastChoice
-		{
-			std::string             key;  // the normalized query
-			std::vector<RE::FormID> ids;  // the list as it was shown, so --N-- means what was printed
-		};
-		LastChoice                g_lastChoice;
-		Npc::Pager                g_pager;
-		std::vector<std::string>  g_pageLines;
-		std::string               g_pageWhat;
-
 		std::string CellText(const RE::TESObjectCELL* a_cell)
 		{
 			if (!a_cell) {
@@ -1953,10 +1964,383 @@ namespace Jump
 			}
 		}
 
+		// ---------- searching by part of a name (0.5) ----------
+		//
+		// One index of everything jumpto can go to (places, saved jumps, map markers, interiors, unique people, worldspaces),
+		// as Search::Items; the matching, ranking and paging are game-free (Search.cpp). Interiors are read live from
+		// the data handler (display name, editor ID, location) once per game; the rest is read when a search runs.
+		// A test cell (Search::IsTestCell, by its names) is left out of every search and only counted.
+
+		using PeoplePtr = std::shared_ptr<std::vector<Person>>;
+
+		struct InteriorInfo
+		{
+			RE::FormID  id{ 0 };
+			std::string name;      // the display name; may be empty
+			std::string editorId;
+			std::string where;     // the cell's location's name, else its parent's; never the cell's own name
+		};
+		std::vector<Search::Item> g_interiorItems;  // one per interior, prepared
+		bool                      g_interiorsBuilt = false;
+
+		// The name of the cell's location, or its parent's, that isn't the cell's own name ("Raven Rock" for The Retching Netch).
+		std::string LocationOf(const RE::TESObjectCELL* a_cell, const std::string& a_ownKey)
+		{
+			// Read from the cell's own extra data (what the game's GetLocation reads too), not through the game's function.
+			const auto* extra = a_cell->extraList.GetByType<RE::ExtraLocation>();
+			const auto* location = extra ? extra->location : nullptr;
+			for (int depth = 0; location && depth < 8; ++depth, location = location->parentLoc) {
+				const char* name = location->GetName();
+				if (name && *name && Search::KeyNoThe(name) != a_ownKey) {
+					return name;
+				}
+			}
+			return {};
+		}
+
+		const std::vector<Search::Item>& InteriorItems()
+		{
+			if (g_interiorsBuilt) {
+				return g_interiorItems;
+			}
+			const auto started = Clock::now();
+			g_interiorsBuilt = true;
+			g_interiorItems.clear();
+			for (auto* cell : RE::TESDataHandler::GetSingleton()->interiorCells) {
+				if (!cell || cell->IsDeleted()) {
+					continue;
+				}
+				const char* name = cell->GetName();
+				const char* edid = cell->GetFormEditorID();
+				std::string display = name ? name : "";
+				std::string editorId = edid ? edid : "";
+				if (display.empty() && editorId.empty()) {
+					continue;
+				}
+				auto       where = LocationOf(cell, Search::KeyNoThe(display));
+				const bool testCell = Search::IsTestCell(display, editorId);
+				auto item = Search::Make(Search::Kind::kInterior, std::move(display), std::move(editorId), std::move(where), true);
+				item.id = cell->GetFormID();
+				item.hidden = testCell;
+				item.mergeKey = std::format("c:{:08X}", item.id);
+				g_interiorItems.push_back(std::move(item));
+			}
+			const auto withLocation = std::ranges::count_if(g_interiorItems, [](const Search::Item& a_item) { return !a_item.where.empty(); });
+			const auto testCells = std::ranges::count_if(g_interiorItems, [](const Search::Item& a_item) { return a_item.hidden; });
+			SKSE::log::info("jumpto: {} interior cells indexed in {:.1f} ms, {} with a location name, {} test cells hidden", g_interiorItems.size(), std::chrono::duration<double, std::milli>(Clock::now() - started).count(), withLocation, testCells);
+			return g_interiorItems;
+		}
+
+		std::string WorldLabel(const RE::TESWorldSpace* a_world)
+		{
+			const char* name = a_world->GetName();
+			return name && *name ? std::string{ name } : ShortName(a_world);
+		}
+
+		// Everything of the kinds asked for. People are read once and kept in a_people.
+		std::vector<Search::Item> BuildItems(RE::PlayerCharacter* a_player, unsigned a_kinds, PeoplePtr& a_people)
+		{
+			using Search::Kind;
+			std::vector<Search::Item> items;
+			const auto                names = SavedNames();
+			if (a_kinds & Search::Bit(Kind::kPlace)) {
+				const auto defaults = Names::Defaults();
+				for (std::size_t i = 0; i < defaults.size(); ++i) {
+					auto item = Search::Make(Kind::kPlace, std::string{ defaults[i].name });
+					item.mergeKey = "k:" + Names::Normalize(defaults[i].name);
+					item.mine = Names::FindOverride(names, defaults[i].name).has_value();
+					item.index = i;
+					items.push_back(std::move(item));
+				}
+			}
+			if (a_kinds & Search::Bit(Kind::kJump)) {
+				for (const auto& name : names) {
+					const auto key = Names::Normalize(name);
+					if (key.empty() || IsPlaceKey(key)) {
+						continue;  // the own spot of a place is part of that place
+					}
+					auto item = Search::Make(Kind::kJump, name);
+					item.mergeKey = "j:" + key;
+					items.push_back(std::move(item));
+				}
+			}
+			if (a_kinds & Search::Bit(Kind::kMarker)) {
+				const auto& markers = Markers();
+				for (std::size_t i = 0; i < markers.size(); ++i) {
+					if (Names::FindDefault(markers[i].name)) {
+						continue;  // a built-in place and its own map marker are one entry
+					}
+					auto item = Search::Make(Kind::kMarker, markers[i].name, "", WorldLabel(markers[i].world));
+					item.mergeKey = std::format("m:{}:{:08X}", markers[i].key, markers[i].world->GetFormID());
+					item.id = markers[i].ref->GetFormID();
+					item.index = i;
+					items.push_back(std::move(item));
+				}
+			}
+			if (a_kinds & Search::Bit(Kind::kInterior)) {
+				const auto& interiors = InteriorItems();
+				items.insert(items.end(), interiors.begin(), interiors.end());
+			}
+			if (a_kinds & Search::Bit(Kind::kPerson)) {
+				if (!a_people) {
+					a_people = std::make_shared<std::vector<Person>>(BuildPeople());
+				}
+				// One entry per person: the reference that is enabled and alive, else the first.
+				std::unordered_map<RE::FormID, std::size_t> best;
+				const auto score = [&](const Person& a_person) { return (a_person.disabled ? 0 : 2) + (a_person.dead ? 0 : 1); };
+				for (std::size_t i = 0; i < a_people->size(); ++i) {
+					const auto& person = (*a_people)[i];
+					if (const auto it = best.find(person.base); it == best.end() || score(person) > score((*a_people)[it->second])) {
+						best[person.base] = i;
+					}
+				}
+				std::vector<std::size_t> chosen;
+				chosen.reserve(best.size());
+				for (const auto& [base, index] : best) {
+					chosen.push_back(index);
+				}
+				std::ranges::sort(chosen);
+				for (const auto index : chosen) {
+					const auto& person = (*a_people)[index];
+					auto        item = Search::Make(Kind::kPerson, person.name, "", person.place, true);
+					item.disabled = person.disabled;
+					item.dead = person.dead;
+					item.distance = DistanceTo(a_player, person);
+					item.id = person.ref;
+					item.index = index;
+					items.push_back(std::move(item));
+				}
+			}
+			if (a_kinds & Search::Bit(Kind::kWorld)) {
+				for (auto* world : RE::TESDataHandler::GetSingleton()->GetFormArray<RE::TESWorldSpace>()) {
+					if (!world) {
+						continue;
+					}
+					const char* name = world->GetName();
+					const char* edid = world->GetFormEditorID();
+					if ((!name || !*name) && (!edid || !*edid)) {
+						continue;
+					}
+					if (name && Names::FindDefault(name)) {
+						continue;  // Whiterun's worldspace is Whiterun
+					}
+					auto item = Search::Make(Kind::kWorld, name ? name : "", edid ? edid : "");
+					item.id = world->GetFormID();
+					item.mergeKey = std::format("w:{:08X}", item.id);
+					items.push_back(std::move(item));
+				}
+			}
+			Search::Merge(items);
+			return items;
+		}
+
+		// Goes where an entry of a list or of a search result leads.
+		void GoItem(RE::PlayerCharacter* a_player, const Search::Item& a_item, const PeoplePtr& a_people, bool a_force)
+		{
+			switch (a_item.kind) {
+			case Search::Kind::kPlace:
+				if (const auto* place = Names::FindDefault(a_item.display)) {
+					if (const auto own = Names::FindOverride(SavedNames(), a_item.display)) {
+						UseOverride(*own);
+					} else {
+						GoDefault(*place);
+					}
+					return;
+				}
+				break;
+			case Search::Kind::kJump:
+				BackJump(a_item.display);
+				return;
+			case Search::Kind::kMarker:
+				for (const auto& marker : Markers()) {
+					if (marker.ref->GetFormID() == a_item.id) {
+						if (const auto own = Names::FindOverride(SavedNames(), marker.name)) {
+							UseOverride(*own);
+						} else {
+							GoMarker(marker);
+						}
+						return;
+					}
+				}
+				break;
+			case Search::Kind::kInterior:
+				if (auto* cell = RE::TESForm::LookupByID<RE::TESObjectCELL>(a_item.id)) {
+					Job job;
+					job.interior = cell;
+					GoInterior(job);
+					return;
+				}
+				break;
+			case Search::Kind::kPerson:
+				if (a_people && a_item.index < a_people->size()) {
+					GoPerson(a_player, (*a_people)[a_item.index], a_force);
+					return;
+				}
+				break;
+			case Search::Kind::kWorld:
+				if (auto* world = RE::TESForm::LookupByID<RE::TESWorldSpace>(a_item.id)) {
+					WorldAlone(world, a_item.Shown());
+					return;
+				}
+				break;
+			}
+			Print(std::format("jumpto: '{}' isn't in this game any more; search again", a_item.Shown()));
+		}
+
+		Search::List g_list;         // the last list shown, whatever kind
+		PeoplePtr    g_listPeople;   // what its person entries point into
+
+		void PrintList()
+		{
+			for (const auto& line : g_list.Lines()) {
+				Print(line);
+			}
+		}
+
+		void ShowList(std::string_view a_text, std::string a_title, std::vector<Search::Item> a_items, std::size_t a_hidden, const PeoplePtr& a_people)
+		{
+			g_list.Set(a_text, std::move(a_title), std::move(a_items), a_hidden);
+			g_listPeople = a_people;
+			PrintList();
+		}
+
+		// jumpto --N--, jumpto <text> --N-- with the list shown last.
+		void PickFromList(RE::PlayerCharacter* a_player, std::size_t a_number, bool a_force)
+		{
+			if (!g_list.Open()) {
+				Print(Search::NoListMessage());
+				return;
+			}
+			const auto* item = g_list.At(a_number);
+			if (!item) {
+				Print(Search::NumberRangeMessage(a_number, g_list.Items().size()));
+				return;
+			}
+			const auto copy = *item;  // going may change nothing here, but a copy costs nothing
+			GoItem(a_player, copy, g_listPeople, a_force);
+		}
+
+		// jumpto next | prev
+		void TurnPage(Npc::Nav a_nav)
+		{
+			if (!g_list.Open()) {
+				Print("jumpto: there is no list yet; search first, like jumpto *netch*");
+				return;
+			}
+			a_nav == Npc::Nav::kNext ? g_list.Next() : g_list.Prev();
+			PrintList();
+		}
+
+		// What a search found: a number picks from it; one match goes there; several are listed (a_goIfOne false: always listed).
+		void Offer(RE::PlayerCharacter* a_player, std::string_view a_text, std::string a_title, std::vector<Search::Item> a_items, std::size_t a_hidden, const PeoplePtr& a_people,
+			std::optional<std::size_t> a_number, bool a_force, bool a_goIfOne = true)
+		{
+			if (a_number) {
+				if (*a_number == 0 || *a_number > a_items.size()) {
+					Print(Search::NumberRangeMessage(*a_number, a_items.size()));
+					return;
+				}
+				GoItem(a_player, a_items[*a_number - 1], a_people, a_force);
+				return;
+			}
+			if (a_items.size() == 1 && a_goIfOne) {
+				GoItem(a_player, a_items.front(), a_people, a_force);
+				return;
+			}
+			ShowList(a_text, std::move(a_title), std::move(a_items), a_hidden, a_people);
+		}
+
+		std::vector<Search::Item> Pick(const std::vector<Search::Item>& a_items, const std::vector<std::size_t>& a_hits)
+		{
+			std::vector<Search::Item> picked;
+			picked.reserve(a_hits.size());
+			for (const auto index : a_hits) {
+				picked.push_back(a_items[index]);
+			}
+			return picked;
+		}
+
+		void LogSearch(std::string_view a_what, std::string_view a_text, std::size_t a_indexed, std::size_t a_found, std::size_t a_hidden, Clock::time_point a_started)
+		{
+			SKSE::log::info("jumpto: {} '{}': {} found of {} indexed, {} test cells left out, {:.1f} ms", a_what, a_text, a_found, a_indexed, a_hidden,
+				std::chrono::duration<double, std::milli>(Clock::now() - a_started).count());
+		}
+
+		// A pattern with * or ? over the kinds asked for: one match goes, several are listed.
+		void WildcardSearch(RE::PlayerCharacter* a_player, std::string_view a_text, unsigned a_kinds, std::optional<std::size_t> a_number, bool a_force, PeoplePtr a_people = nullptr)
+		{
+			const auto started = Clock::now();
+			const auto pattern = Search::MakePattern(a_text);
+			if (pattern.literal < 2) {
+				Print(Search::TooShortMessage(a_text));
+				return;
+			}
+			const auto items = BuildItems(a_player, a_kinds, a_people);
+			const auto result = Search::ByPattern(items, pattern, a_kinds);
+			LogSearch("pattern", a_text, items.size(), result.hits.size(), result.hidden, started);
+			if (result.hits.empty()) {
+				Print(Search::PatternNoMatchMessage(a_text, result.hidden));
+				if (Search::LooksLikeRegex(a_text)) {
+					Print(Search::RegexHint(a_text));
+				}
+				return;
+			}
+			const auto count = result.hits.size();
+			Offer(a_player, a_text, std::format("{} match{} for '{}'", count, count == 1 ? "" : "es", a_text), Pick(items, result.hits), result.hidden, a_people, a_number, a_force);
+		}
+
+		// Nothing had the exact name. Every typed word in a name, an editor ID or a location; then close spellings; then the error.
+		void NothingMatched(RE::PlayerCharacter* a_player, std::string_view a_text, PeoplePtr a_people, bool a_notUnique, std::optional<std::size_t> a_number, bool a_force)
+		{
+			const auto started = Clock::now();
+			const auto items = BuildItems(a_player, Search::kAllKinds, a_people);
+			const auto words = Search::ByWords(items, a_text);
+			if (!words.hits.empty()) {
+				LogSearch("words", a_text, items.size(), words.hits.size(), words.hidden, started);
+				const auto count = words.hits.size();
+				Offer(a_player, a_text, std::format("{} match{} for '{}'", count, count == 1 ? "" : "es", a_text), Pick(items, words.hits), words.hidden, a_people, a_number, a_force);
+				return;
+			}
+			if (a_notUnique) {
+				Print(Npc::NotUniqueMessage(a_text));
+				return;
+			}
+			const auto close = Search::ByCloseSpelling(items, a_text);
+			LogSearch("close spellings of", a_text, items.size(), close.hits.size(), words.hidden, started);
+			if (!close.hits.empty()) {
+				// Never an automatic jump: always a list (a number still picks).
+				Offer(a_player, a_text, Search::DidYouMeanTitle(a_text), Pick(items, close.hits), 0, a_people, a_number, a_force, false);
+				return;
+			}
+			Print(Search::NoMatchMessage(a_text, words.hidden));
+			if (Search::LooksLikeRegex(a_text)) {
+				Print(Search::RegexHint(a_text));
+			}
+		}
+
+		// jumpto places <pattern>: places and map markers that match, as a list.
+		void PlacesSearch(RE::PlayerCharacter* a_player, std::string_view a_text)
+		{
+			const auto pattern = Search::MakePattern(a_text);
+			if (pattern.literal < 2) {
+				Print(Search::TooShortMessage(a_text));
+				return;
+			}
+			constexpr unsigned kinds = Search::Bit(Search::Kind::kPlace) | Search::Bit(Search::Kind::kMarker);
+			PeoplePtr          none;
+			const auto         items = BuildItems(a_player, kinds, none);
+			const auto         result = Search::ByPattern(items, pattern, kinds);
+			if (result.hits.empty()) {
+				Print(std::format("jumpto: no place or map marker matches '{}'", a_text));
+				return;
+			}
+			ShowList(a_text, std::format("{} places and map markers match '{}'", result.hits.size(), a_text), Pick(items, result.hits), 0, nullptr);
+		}
+
 		// Finds the people for a typed name or form ID, ranked.
 		struct Found
 		{
-			std::vector<Person>         people;
+			PeoplePtr                   people;
 			std::vector<Npc::Candidate> sorted;
 			std::unordered_map<RE::FormID, std::size_t> byId;  // into people
 			bool                        notUnique{ false };     // nobody, but NPCs without the unique flag match
@@ -1966,25 +2350,26 @@ namespace Jump
 		{
 			Found found;
 			std::set<std::string> others;
-			found.people = BuildPeople(&others);
+			found.people = std::make_shared<std::vector<Person>>(BuildPeople(&others));
+			const auto&              people = *found.people;
 			std::vector<std::size_t> hits;
 			if (a_query.formId) {
-				for (std::size_t i = 0; i < found.people.size(); ++i) {
-					if (found.people[i].ref == *a_query.formId || found.people[i].base == *a_query.formId) {
+				for (std::size_t i = 0; i < people.size(); ++i) {
+					if (people[i].ref == *a_query.formId || people[i].base == *a_query.formId) {
 						hits.push_back(i);
 					}
 				}
 			} else {
 				std::vector<std::string> names;
-				names.reserve(found.people.size());
-				for (const auto& person : found.people) {
+				names.reserve(people.size());
+				for (const auto& person : people) {
 					names.push_back(person.name);
 				}
 				hits = Npc::Match(names, a_query.text).indices;
 			}
 			for (const auto i : hits) {
-				found.sorted.push_back(CandidateOf(a_player, found.people[i]));
-				found.byId[found.people[i].ref] = i;
+				found.sorted.push_back(CandidateOf(a_player, people[i]));
+				found.byId[people[i].ref] = i;
 			}
 			Npc::SortForList(found.sorted);
 			if (hits.empty()) {
@@ -2001,62 +2386,53 @@ namespace Jump
 			return found;
 		}
 
-		// "jumpto npc <name>" and "jumpto <name>" once nothing else has that name.
+		// "jumpto npc <name>" and "jumpto <name>" once nothing else has that name: one enabled, living, unique person
+		// is taken directly; otherwise the list, nearest first; --N-- picks.
 		void GoPeople(RE::PlayerCharacter* a_player, const Npc::Query& a_query, Found& a_found)
 		{
-			auto&       sorted = a_found.sorted;
-			const auto  key = Names::Normalize(a_query.text);
-			std::optional<RE::FormID> chosen;
-			if (a_query.number) {
-				// --N--: the list as it was last shown for this name, else a fresh one.
-				std::vector<RE::FormID> ids;
-				if (g_lastChoice.key == key && !g_lastChoice.ids.empty()) {
-					ids = g_lastChoice.ids;
-				} else {
-					for (const auto& candidate : sorted) {
-						ids.push_back(candidate.id);
-					}
-				}
-				if (*a_query.number > ids.size()) {
-					Print(Npc::NumberRangeMessage(*a_query.number, ids.size()));
-					return;
-				}
-				chosen = ids[*a_query.number - 1];
-			} else if (const auto pick = Npc::AutoPick(sorted)) {
-				chosen = sorted[*pick].id;
+			const auto&               sorted = a_found.sorted;
+			std::vector<Search::Item> items;
+			for (const auto& candidate : sorted) {
+				const auto  index = a_found.byId.at(candidate.id);
+				const auto& person = (*a_found.people)[index];
+				auto        item = Search::Make(Search::Kind::kPerson, person.name, "", person.place, true);
+				item.disabled = !candidate.enabled;
+				item.dead = !candidate.alive;
+				item.distance = candidate.distance;
+				item.id = person.ref;
+				item.index = index;
+				items.push_back(std::move(item));
 			}
-			if (chosen) {
-				const auto it = a_found.byId.find(*chosen);
-				if (it == a_found.byId.end()) {
-					// The list shown earlier names someone who is not in this index any more.
-					Print(std::format("jumpto: that person is not in the index now; type jumpto npc {} again to see the list", a_query.text));
-					g_lastChoice = {};
+			if (a_query.number) {
+				// The list as it was last shown for this name, else a fresh one.
+				if (g_list.Open() && g_list.Key() == Names::Normalize(a_query.text)) {
+					PickFromList(a_player, *a_query.number, a_query.force);
 					return;
 				}
-				g_lastChoice = {};
-				GoPerson(a_player, a_found.people[it->second], a_query.force);
+				Offer(a_player, a_query.text, {}, std::move(items), 0, a_found.people, a_query.number, a_query.force);
 				return;
 			}
-			// Several: a numbered list, nearest first.
-			g_lastChoice.key = key;
-			g_lastChoice.ids.clear();
-			for (const auto& candidate : sorted) {
-				g_lastChoice.ids.push_back(candidate.id);
+			if (const auto pick = Npc::AutoPick(sorted)) {
+				GoItem(a_player, items[*pick], a_found.people, a_query.force);
+				return;
 			}
-			Print(Npc::ChooseHeader(sorted.size(), a_query.text));
-			for (std::size_t i = 0; i < sorted.size() && i < Npc::kListMax; ++i) {
-				Print(Npc::ListLine(i + 1, sorted[i]));
-			}
-			if (sorted.size() > Npc::kListMax) {
-				Print(Npc::MoreLine(sorted.size() - Npc::kListMax));
-			}
+			const auto count = items.size();
+			ShowList(a_query.text, std::format("{} people match '{}'", count, a_query.text), std::move(items), 0, a_found.people);
 		}
 
 		void PersonCommand(RE::PlayerCharacter* a_player, std::string_view a_rest)
 		{
 			const auto query = Npc::ParseQuery(a_rest);
 			if (query.text.empty()) {
-				Print("jumpto npc <name> [--N--] [force]    go to a unique NPC by name or form ID; jumpto npcs [text] lists them");
+				if (query.number) {
+					PickFromList(a_player, *query.number, query.force);
+					return;
+				}
+				Print("jumpto npc <name> [--N--] [force]    go to a unique NPC by name or form ID; jumpto npcs [text] lists them; * and ? work in the name");
+				return;
+			}
+			if (Search::HasWildcard(query.text)) {
+				WildcardSearch(a_player, query.text, Search::Bit(Search::Kind::kPerson), query.number, query.force);
 				return;
 			}
 			auto found = FindPeople(a_player, query);
@@ -2067,68 +2443,69 @@ namespace Jump
 			GoPeople(a_player, query, found);
 		}
 
-		void PrintPage()
-		{
-			Print(Npc::PageHeader(g_pager, g_pageWhat));
-			for (auto i = g_pager.First(); i < g_pager.End(); ++i) {
-				Print(g_pageLines[i]);
-			}
-		}
-
 		// jumpto npcs [text] | next | prev
 		void ListPeople(RE::PlayerCharacter* a_player, std::string_view a_rest)
 		{
 			const auto args = Npc::ParseListArgs(a_rest);
 			if (args.nav != Npc::Nav::kNone) {
-				if (g_pageLines.empty()) {
-					Print("jumpto: no list yet; type jumpto npcs [text] first");
-					return;
-				}
-				args.nav == Npc::Nav::kNext ? g_pager.Next() : g_pager.Prev();
-				PrintPage();
+				TurnPage(args.nav);
+				return;
+			}
+			const bool wildcard = Search::HasWildcard(args.text);
+			if (wildcard && Search::LiteralCount(args.text) < 2) {
+				Print(Search::TooShortMessage(args.text));
 				return;
 			}
 			std::set<std::string> others;
-			const auto people = BuildPeople(&others);
-			std::vector<Npc::Candidate> items;
+			auto                  people = std::make_shared<std::vector<Person>>(BuildPeople(&others));
+			std::vector<std::size_t> hits;
 			if (args.text.empty()) {
-				// One line each: the actor that is enabled and alive if there is one.
-				std::unordered_map<RE::FormID, Npc::Candidate> best;
-				for (const auto& person : people) {
-					auto candidate = CandidateOf(a_player, person);
-					const auto score = [](const Npc::Candidate& a_candidate) { return (a_candidate.enabled ? 2 : 0) + (a_candidate.alive ? 1 : 0); };
-					if (const auto it = best.find(candidate.base); it == best.end() || score(candidate) > score(it->second)) {
-						best[candidate.base] = std::move(candidate);
+				for (std::size_t i = 0; i < people->size(); ++i) {
+					hits.push_back(i);
+				}
+			} else if (wildcard) {
+				const auto pattern = Search::MakePattern(args.text);
+				for (std::size_t i = 0; i < people->size(); ++i) {
+					const auto& name = (*people)[i].name;
+					if (Search::WildMatch(pattern.text, Names::Normalize(name)) || Search::WildMatch(pattern.text, Search::KeyNoThe(name))) {
+						hits.push_back(i);
 					}
 				}
-				for (auto& [base, candidate] : best) {
-					items.push_back(std::move(candidate));
-				}
-				g_pageWhat = "unique people";
 			} else {
 				std::vector<std::string> names;
-				names.reserve(people.size());
-				for (const auto& person : people) {
+				names.reserve(people->size());
+				for (const auto& person : *people) {
 					names.push_back(person.name);
 				}
-				for (const auto i : Npc::Match(names, args.text).indices) {
-					items.push_back(CandidateOf(a_player, people[i]));
-				}
-				g_pageWhat = std::format("people matching '{}'", args.text);
+				hits = Npc::Match(names, args.text).indices;
 			}
-			if (items.empty()) {
+			if (hits.empty()) {
 				const std::vector<std::string> otherNames{ others.begin(), others.end() };
-				const bool                     notUnique = !args.text.empty() && !Npc::Match(otherNames, args.text).indices.empty();
+				const bool                     notUnique = !args.text.empty() && !wildcard && !Npc::Match(otherNames, args.text).indices.empty();
 				Print(notUnique ? Npc::NotUniqueMessage(args.text) : Npc::NoOneMessage(args.text));
 				return;
 			}
-			std::ranges::sort(items, [](const Npc::Candidate& a_lhs, const Npc::Candidate& a_rhs) { return std::tie(a_lhs.name, a_lhs.id) < std::tie(a_rhs.name, a_rhs.id); });
-			g_pageLines.clear();
-			for (std::size_t i = 0; i < items.size(); ++i) {
-				g_pageLines.push_back(Npc::ListLine(i + 1, items[i]));
+			// One line per person: the reference that is enabled and alive if there is one.
+			std::unordered_map<RE::FormID, std::size_t> best;
+			const auto score = [&](const Person& a_person) { return (a_person.disabled ? 0 : 2) + (a_person.dead ? 0 : 1); };
+			for (const auto i : hits) {
+				if (const auto it = best.find((*people)[i].base); it == best.end() || score((*people)[i]) > score((*people)[it->second])) {
+					best[(*people)[i].base] = i;
+				}
 			}
-			g_pager.Reset(items.size());
-			PrintPage();
+			std::vector<Search::Item> items;
+			for (const auto& [base, i] : best) {
+				const auto& person = (*people)[i];
+				auto        item = Search::Make(Search::Kind::kPerson, person.name, "", person.place, true);
+				item.disabled = person.disabled;
+				item.dead = person.dead;
+				item.id = person.ref;
+				item.index = i;
+				items.push_back(std::move(item));
+			}
+			std::ranges::sort(items, [](const Search::Item& a_lhs, const Search::Item& a_rhs) { return std::tie(a_lhs.sortKey, a_lhs.id) < std::tie(a_rhs.sortKey, a_rhs.id); });
+			const auto count = items.size();
+			ShowList(args.text, args.text.empty() ? std::format("{} unique people", count) : std::format("{} people matching '{}'", count, args.text), std::move(items), 0, people);
 		}
 
 		void Usage()
@@ -2139,9 +2516,15 @@ namespace Jump
 			Print("jumpto <worldspace>          a worldspace alone: Solstheim = Raven Rock, Tamriel = Whiterun's gate, a city = inside its gate,");
 			Print("                             any other = its entrance (jumpto :DLC2SolstheimWorld works too)");
 			Print("jumpto <place>               a place by its name: whiterun, winterhold, raven rock, ... or any map marker's name");
+			Print("jumpto <interior>            an interior by its name (the retching netch, bee and barb) or editor ID");
 			Print("jumpto places [text]         the built-in places (and map markers matching text)");
 			Print("jumpto <person>              a person by name: lydia, ulfric, teldryn sero (jumpto npc <name> [--N--] [force])");
-			Print("jumpto npcs [text]           list unique NPCs (those matching text); next / prev for more pages");
+			Print("jumpto npcs [text]           list unique NPCs (those matching text); jumpto next / prev for more pages");
+			Print("jumpto *text*                SEARCH (new in 0.5, not tried in game yet): * is any text, ? is one character; every name above is searched:");
+			Print("                             places, your jumps, map markers, interiors (name and editor ID), unique people, worldspaces");
+			Print("                             jumpto *retching*, jumpto dinya*   one match: you go there; several: a numbered list");
+			Print("jumpto --3--                 picks number 3 of the last list (also jumpto <same text> --3--);  jumpto next | prev  turn its pages");
+			Print("                             without stars, a name that isn't exact is searched by its words (jumpto ivarstead inn), then by close spellings");
 			Print("jumpto whereami              your position, cell and worldspace, and the jumpto line back here");
 			Print("jumpto save <name>           remember where you are     jumpto back <name>   go there again");
 			Print("jumpto listjumps [text]      saved jumps (with text in their name)   jumpto showjump <name>   where one is");
@@ -2166,6 +2549,13 @@ namespace Jump
 		if (!player || !player->GetParentCell()) {
 			Print("jumpto: load a game first");
 			return;
+		}
+		// With a list open, "next" and "prev" turn its pages (a place called that can't be reached meanwhile).
+		if (g_list.Open()) {
+			if (const auto nav = Npc::ParseListArgs(text).nav; nav != Npc::Nav::kNone) {
+				TurnPage(nav);
+				return;
+			}
 		}
 		// Sub-commands: the first word, then the rest of the line.
 		const auto split = text.find_first_of(" \t");
@@ -2196,7 +2586,11 @@ namespace Jump
 			return;
 		}
 		if (EqualsNoCase(word, "places")) {
-			ListPlaces(rest);
+			if (Search::HasWildcard(rest)) {
+				PlacesSearch(player, rest);
+			} else {
+				ListPlaces(rest);
+			}
 			return;
 		}
 		if (EqualsNoCase(word, "npc")) {
@@ -2243,30 +2637,55 @@ namespace Jump
 		} else {
 			RE::TESObjectCELL* cell = nullptr;
 			if (!hasColon && !where.empty()) {
-				// X,Y was tried above. Now: your own spot for a place, a built-in place, a cell, a map marker
-				// by its displayed name, a worldspace alone.
-				const auto                        names = SavedNames();
-				const Names::DefaultPlace*        place = nullptr;
-				const Marker*                     marker = nullptr;
-				RE::TESWorldSpace*                alone = nullptr;
-				std::optional<std::string>        own;
-				std::optional<Found>              people;
-				const auto                        personQuery = Npc::ParseQuery(where);
+				// X,Y was tried above. A number from the last list; a pattern with * or ?; then, in this order: your
+				// own spot for a place, any saved jump, a built-in place, a cell by form ID or editor ID, a map marker
+				// by its displayed name, an interior by its displayed name, a person, a worldspace alone. Then the search.
+				const auto personQuery = Npc::ParseQuery(where);
+				if (personQuery.number) {
+					if (personQuery.text.empty() || (g_list.Open() && g_list.Key() == Names::Normalize(personQuery.text))) {
+						PickFromList(player, *personQuery.number, personQuery.force);
+						return;
+					}
+				}
+				// A trailing --N-- or "force" belongs to the search, not to the name.
+				const std::string_view name = (personQuery.number || personQuery.force) && !personQuery.text.empty() ? std::string_view{ personQuery.text } : where;
+				if (Search::HasWildcard(name)) {
+					WildcardSearch(player, name, Search::kAllKinds, personQuery.number, personQuery.force);
+					return;
+				}
+				const auto                 names = SavedNames();
+				const Names::DefaultPlace* place = nullptr;
+				const Marker*              marker = nullptr;
+				RE::TESWorldSpace*         alone = nullptr;
+				std::optional<std::string> own;
+				std::optional<std::string> saved;
+				std::optional<Found>       people;
+				std::vector<Search::Item>  interiors;
 				const auto kind = Names::Decide(
 					false,
 					[&] {
-						place = Names::FindDefault(where);
-						own = place ? Names::FindOverride(names, where) : std::nullopt;
+						place = Names::FindDefault(name);
+						own = place ? Names::FindOverride(names, name) : std::nullopt;
 						return own.has_value();
+					},
+					[&] {
+						saved = Names::FindOverride(names, name);
+						return saved.has_value();
 					},
 					[&] { return place != nullptr; },
 					[&] {
-						cell = FindCell(where);
+						cell = FindCell(name);
 						return cell != nullptr;
 					},
 					[&] {
-						marker = PickMarker(where);
+						marker = PickMarker(name);
 						return marker != nullptr;
+					},
+					[&] {
+						// An interior called that; a test cell doesn't count.
+						const auto& all = InteriorItems();
+						interiors = Pick(all, Search::ByExactName(all, name, Search::Kind::kInterior));
+						return !interiors.empty();
 					},
 					[&] {
 						// Not an exact name of anything else: a person?
@@ -2274,38 +2693,35 @@ namespace Jump
 						return !people->sorted.empty();
 					},
 					[&] {
-						alone = FindWorld(where);
+						alone = FindWorld(name);
 						return alone != nullptr;
 					});
 				switch (kind) {
 				case Names::Target::kOverride:
 					UseOverride(*own);
 					return;
+				case Names::Target::kSaved:
+					BackJump(*saved);
+					return;
 				case Names::Target::kDefault:
 					GoDefault(*place);
 					return;
 				case Names::Target::kMarker:
-					if (const auto mine = Names::FindOverride(names, where)) {
-						UseOverride(*mine);
-					} else {
-						GoMarker(*marker);
-					}
+					GoMarker(*marker);
+					return;
+				case Names::Target::kInterior:
+					Offer(player, name, std::format("{} interiors are called '{}'", interiors.size(), name), std::move(interiors), 0, nullptr, personQuery.number, personQuery.force);
 					return;
 				case Names::Target::kPerson:
 					GoPeople(player, personQuery, *people);
 					return;
 				case Names::Target::kWorld:
-					WorldAlone(alone, where);
+					WorldAlone(alone, name);
 					return;
 				case Names::Target::kCell:
 					break;
 				default:
-					if (people && people->notUnique) {
-						Print(Npc::NotUniqueMessage(where));
-						return;
-					}
-					Print(std::format("jumpto: '{}' isn't X,Y, a place or map marker name, and no cell has that form ID or editor ID{}", where,
-						Parse::FormId(where) ? " (an exterior cell's form only exists while it's loaded: use its X,Y)" : ""));
+					NothingMatched(player, name, people ? people->people : nullptr, people && people->notUnique, personQuery.number, personQuery.force);
 					return;
 				}
 			} else {
@@ -2351,9 +2767,10 @@ namespace Jump
 	void OnGameChange()
 	{
 		++g_epoch;
-		g_lastChoice = {};
-		g_pageLines.clear();
-		g_pager.Reset(0);
+		g_list.Clear();
+		g_listPeople.reset();
+		g_interiorItems.clear();  // the forms of the old game are gone
+		g_interiorsBuilt = false;
 		g_markers.clear();  // the forms of the old game are gone
 		g_markersBuilt = false;
 		if (g_job) {

@@ -8,7 +8,7 @@
 namespace Names
 {
 	// A name compared ignoring case, spaces, hyphens, underscores and apostrophes (also the curly ones):
-	// "Shor's Stone", "shors stone" and "SHORS-STONE" are the same.
+	// "Shor's Stone", "shors stone" and "SHORS-STONE" are the same. '&' is read as "and" ("Bee & Barb").
 	std::string Normalize(std::string_view a_text);
 
 	enum class Group
@@ -50,9 +50,11 @@ namespace Names
 	{
 		kCoordinates,  // X,Y
 		kOverride,     // the user's own saved jump under a default place's name
+		kSaved,        // any other saved jump, by its exact name
 		kDefault,      // a built-in place
 		kCell,         // a cell by form ID or editor ID
 		kMarker,       // a map marker by its displayed name
+		kInterior,     // an interior cell by its displayed name
 		kPerson,       // a person by name
 		kWorld,        // a worldspace alone
 		kNothing,
@@ -66,6 +68,13 @@ namespace Names
 	// The same with a person by name between the map markers and the worldspace.
 	Target Decide(bool a_coordinates, const std::function<bool()>& a_override, const std::function<bool()>& a_defaultPlace,
 		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_person,
+		const std::function<bool()>& a_world);
+
+	// 0.5: the same with a saved jump (by its exact name) after the own spots for places, and an interior by its
+	// displayed name after the map markers: X,Y; own spot for a place; saved jump; built-in place; cell by ID;
+	// map marker; interior by name; person; worldspace.
+	Target Decide(bool a_coordinates, const std::function<bool()>& a_override, const std::function<bool()>& a_saved, const std::function<bool()>& a_defaultPlace,
+		const std::function<bool()>& a_cell, const std::function<bool()>& a_marker, const std::function<bool()>& a_interior, const std::function<bool()>& a_person,
 		const std::function<bool()>& a_world);
 
 	// ---------- jumpto reset all ----------
