@@ -90,7 +90,7 @@ case, spaces, hyphens and apostrophes.
 - `jumpto places [text]` lists the places (`(yours)` marks overrides) and, with text, matching map markers (at
   most 40). `jumpto listjumps` marks overrides too.
 
-Places are new in 0.3 and have been tried in game on 1.7.104.
+Places are new in 0.3. Cities, towns and map markers have been tried in game on 1.7.104.
 
 ## People by name
 
