@@ -90,7 +90,7 @@ case, spaces, hyphens and apostrophes.
 - `jumpto places [text]` lists the places (`(yours)` marks overrides) and, with text, matching map markers (at
   most 40). `jumpto listjumps` marks overrides too.
 
-**Places are new in 0.3 and have not been tried in game.**
+Places are new in 0.3 and have been tried in game on 1.7.104.
 
 ## People by name
 
@@ -120,7 +120,7 @@ person is never moved, enabled or changed.
 - **Order for `jumpto <text>`:** X,Y; your own spot for a place; a built-in place; a cell; a map marker; a
   person; a worldspace alone.
 
-**People are new in 0.4 and have not been tried in game.** The reading of the plugins was checked against a
+People are new in 0.4 and have been tried in game on 1.7.104. The reading of the plugins was checked against a
 database of the five base plugins: all 12,850 placed actors, with positions, flags and cells, agree.
 
 ## Saved jumps
@@ -196,13 +196,12 @@ The console shows where you landed and how far from the cell's center. The same 
 - [SKSE64](https://skse.silverlock.org/)
 - [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
 
-Version 0.1 was developed and tested on Skyrim 1.6.1170; on 1.7.104 it loads and its hooks install.
-**Version 0.2's new entry method (one complete destination handed to the game) has not been tried in game in this
-mod, on any version.** It was checked in the game's code on 1.6.1170 and 1.7.104 (the same Address Library IDs
-and code on both), and another mod uses the same method for doors. Raven Rock, the Whiterun gate, city gates,
-entrances, the open cities handling, the way back after a timeout and the open sea landing are untested in game
-too. The DLL also targets other SE and AE versions, untested; where the direct method isn't available the
-older way is used. VR isn't supported.
+Version 0.4 has been tried in game on Skyrim 1.7.104: jumps to another worldspace not yet visited in the session
+(Raven Rock), cities and towns by name, map markers, and people by name. On 1.6.1170 the game code it uses was
+checked (the same Address Library IDs and code), but only version 0.1 has been played there. Not tried in game
+yet: the open cities handling (neither open cities mod has been tested), the way back after a failed jump, and the
+open sea landing. The DLL also targets other SE and AE versions, untested; where the direct method isn't available
+the older way is used. VR isn't supported.
 
 ## Limits
 
