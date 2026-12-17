@@ -2520,7 +2520,7 @@ namespace Jump
 			Print("jumpto places [text]         the built-in places (and map markers matching text)");
 			Print("jumpto <person>              a person by name: lydia, ulfric, teldryn sero (jumpto npc <name> [--N--] [force])");
 			Print("jumpto npcs [text]           list unique NPCs (those matching text); jumpto next / prev for more pages");
-			Print("jumpto *text*                SEARCH (new in 0.5, not tried in game yet): * is any text, ? is one character; every name above is searched:");
+			Print("jumpto *text*                SEARCH (new in 0.5): * is any text, ? is one character; every name above is searched:");
 			Print("                             places, your jumps, map markers, interiors (name and editor ID), unique people, worldspaces");
 			Print("                             jumpto *retching*, jumpto dinya*   one match: you go there; several: a numbered list");
 			Print("jumpto --3--                 picks number 3 of the last list (also jumpto <same text> --3--);  jumpto next | prev  turn its pages");
@@ -2710,8 +2710,12 @@ namespace Jump
 					GoMarker(*marker);
 					return;
 				case Names::Target::kInterior:
-					Offer(player, name, std::format("{} interiors are called '{}'", interiors.size(), name), std::move(interiors), 0, nullptr, personQuery.number, personQuery.force);
+				{
+					// The title first: as an argument it could be made after the list has been moved away.
+					auto title = std::format("{} interiors are called '{}'", interiors.size(), name);
+					Offer(player, name, std::move(title), std::move(interiors), 0, nullptr, personQuery.number, personQuery.force);
 					return;
+				}
 				case Names::Target::kPerson:
 					GoPeople(player, personQuery, *people);
 					return;

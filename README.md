@@ -43,7 +43,7 @@ whereami: 22592, -10176, -3601
 
 ## Searching
 
-*New in 0.5 and not tried in game yet.* You don't have to remember a whole name or where it is:
+*New in 0.5.* You don't have to remember a whole name or where it is:
 
 ```
 jumpto *retching*          The Retching Netch (an interior in Raven Rock)
@@ -231,8 +231,8 @@ The console shows where you landed and how far from the cell's center. The same 
 - [SKSE64](https://skse.silverlock.org/)
 - [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
 
-Version 0.4 has been tried in game on Skyrim 1.7.104: jumps to another worldspace not yet visited in the session
-(Raven Rock), cities and towns by name, map markers, and people by name. **Search (0.5) has not been tried in game yet.** On 1.6.1170 the game code it uses was
+Versions 0.4 and 0.5 have been tried in game on Skyrim 1.7.104: jumps to another worldspace not yet visited in the session
+(Raven Rock), cities and towns by name, map markers, people by name, and searching by part of a name. On 1.6.1170 the game code it uses was
 checked (the same Address Library IDs and code), but only version 0.1 has been played there. Not tried in game
 yet: the open cities handling (neither open cities mod has been tested), the way back after a failed jump, and the
 open sea landing. The DLL also targets other SE and AE versions, untested; where the direct method isn't available
